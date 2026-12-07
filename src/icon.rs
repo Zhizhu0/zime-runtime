@@ -125,14 +125,10 @@ fn point_in_z_glyph(u: f32, v: f32) -> bool {
     d1 <= stroke || d2 <= stroke * 0.95 || d3 <= stroke
 }
 
-/// Write a valid multi-size (16, 32, 48) `.ico` file for active mode (`false`).
-pub fn write_ico_file(path: &std::path::Path) -> std::io::Result<()> {
-    write_ico_file_mode(path, false)
-}
-
-/// Write a valid multi-size (16, 32, 48) `.ico` file for either active (`false`) or passthrough (`true`) mode.
-pub fn write_ico_file_mode(path: &std::path::Path, passthrough: bool) -> std::io::Result<()> {
-    let sizes = [16u32, 32u32, 48u32];
+/// Render a valid multi-size (16, 32, 48, 64) `.ico` byte buffer for either active (`false`) or
+/// passthrough (`true`) mode.
+pub fn render_zime_ico_bytes(passthrough: bool) -> Vec<u8> {
+    let sizes = [16u32, 32u32, 48u32, 64u32];
     let mut images: Vec<(u32, Vec<u8>)> = Vec::new();
 
     for &sz in &sizes {
@@ -183,6 +179,50 @@ pub fn write_ico_file_mode(path: &std::path::Path, passthrough: bool) -> std::io
         out.extend_from_slice(dib);
     }
 
+    out
+}
+
+/// Crisp vector SVG representation of the ZIME squircle icon (for browser tabs & web UI).
+pub fn render_zime_svg(passthrough: bool) -> &'static str {
+    if passthrough {
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#64748b"/>
+      <stop offset="100%" stop-color="#475569"/>
+    </linearGradient>
+  </defs>
+  <rect x="2.5" y="2.5" width="59" height="59" rx="15" fill="url(#bg)"/>
+  <path d="M18 19 H46 L19 45 H46" fill="none" stroke="#ffffff" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"##
+    } else {
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#7c3aed"/>
+    </linearGradient>
+    <radialGradient id="gloss" cx="25%" cy="15%" r="70%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="2.5" y="2.5" width="59" height="59" rx="15" fill="url(#bg)"/>
+  <rect x="2.5" y="2.5" width="59" height="59" rx="15" fill="url(#gloss)"/>
+  <path d="M18 19 H46 L19 45 H46" fill="none" stroke="#ffffff" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="48.5" cy="16" r="4.2" fill="#38e4ff"/>
+</svg>"##
+    }
+}
+
+/// Write a valid multi-size (16, 32, 48, 64) `.ico` file for active mode (`false`).
+pub fn write_ico_file(path: &std::path::Path) -> std::io::Result<()> {
+    write_ico_file_mode(path, false)
+}
+
+/// Write a valid multi-size (16, 32, 48, 64) `.ico` file for either active (`false`) or passthrough (`true`) mode.
+pub fn write_ico_file_mode(path: &std::path::Path, passthrough: bool) -> std::io::Result<()> {
+    let out = render_zime_ico_bytes(passthrough);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }

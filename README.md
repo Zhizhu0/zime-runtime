@@ -1,6 +1,6 @@
 # zime-runtime
 
-ZIME 输入法的跨平台运行时桥接层，连接纯只读核心算法引擎 [`zime-core`](../zime-core) 与各平台输入法前端（如 [`zime4windows`](../zime4windows)）。
+ZIME 输入法的跨平台运行时桥接层，连接纯只读核心算法引擎 [`zime-core`](https://github.com/Zhizhu0/zime-core) 与各平台输入法前端（如 [`zime4windows`](https://github.com/Zhizhu0/zime4windows)）。
 
 ## 核心职责
 

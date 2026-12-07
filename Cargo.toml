@@ -1,11 +1,11 @@
 [package]
 name = "zime-runtime"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Cross-platform ZIME runtime bridge: I/O, networking, user dictionary management, shortcuts, punctuation/S2T, incremental context & settings server"
 
 [dependencies]
-zime-core = { path = "../zime-core" }
+zime-core = { git = "https://github.com/Zhizhu0/zime-core.git", branch = "main" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 

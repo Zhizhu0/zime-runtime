@@ -1,7 +1,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -9,6 +9,7 @@ use zime_core::ContextHint;
 
 use crate::config::{PunctuationMode, RuntimeConfig, ScriptMode};
 use crate::events::{self, BusEvent};
+use crate::icon;
 use crate::logger;
 use crate::packs;
 use crate::runtime::SharedRuntime;
@@ -115,6 +116,19 @@ fn handle_http(
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
             write_response(&mut stream, "200 OK", "text/html; charset=utf-8", SETTINGS_HTML.as_bytes());
+        }
+        ("GET", "/favicon.ico") => {
+            static FAVICON_ICO: OnceLock<Vec<u8>> = OnceLock::new();
+            let bytes = FAVICON_ICO.get_or_init(|| icon::render_zime_ico_bytes(false));
+            write_response(&mut stream, "200 OK", "image/x-icon", bytes);
+        }
+        ("GET", "/favicon.svg") => {
+            write_response(
+                &mut stream,
+                "200 OK",
+                "image/svg+xml; charset=utf-8",
+                icon::render_zime_svg(false).as_bytes(),
+            );
         }
         ("GET", "/api/events") => {
             handle_sse_stream(stream, engine);
@@ -1390,5 +1404,19 @@ mod tests {
             saw_numpad,
             "Expected real-time SSE push for numpad_decimal_always_english=true"
         );
+    }
+
+    #[test]
+    fn test_settings_favicon_routes() {
+        assert!(SETTINGS_HTML.contains(r#"href="/favicon.ico""#));
+        assert!(SETTINGS_HTML.contains(r#"href="/favicon.svg""#));
+
+        let ico = icon::render_zime_ico_bytes(false);
+        // ICO header: reserved=0, type=1 (icon), count=4 (16/32/48/64)
+        assert!(ico.len() > 64);
+        assert_eq!(&ico[0..6], &[0, 0, 1, 0, 4, 0]);
+
+        let svg = icon::render_zime_svg(false);
+        assert!(svg.starts_with("<svg ") && svg.contains("</svg>"));
     }
 }
