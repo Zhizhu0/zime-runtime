@@ -1,0 +1,3361 @@
+use crate::config::{InputSettings, PunctuationMode, RuntimeConfig, ScriptMode};
+use crate::context_manager::ContextManager;
+use crate::events::{self, BusEvent};
+use crate::loader::{AssetLoader, EmojiFilesStamp, LoadedAssets};
+use crate::logger::log_line;
+use crate::packs;
+use crate::shortcuts::{KeyCode, ModifierKey, Modifiers, ShortcutAction, ShortcutTracker};
+use crate::user_store::UserProfileManager;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use zime_core::{
+    to_traditional, Candidate, CompositionSession, ContextHint, ContextIndex, DecodeResources,
+    DictPackEntryConfig, DictPackManager, DictPackStats, EmojiMapper, EngineConfig, InputToken,
+    KeyboardLayout, SelectOutcome, ShuangpinScheme, ZimeEngine,
+};
+
+pub const PAGE_SIZE: usize = 7;
+
+/// Inline setting toggle action attached to a special command candidate (e.g. typing `英` surfaces
+/// `⚙ 切换为英文符号` right after `英` when currently in Chinese punctuation mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateAction {
+    SetPunctuationEnglish,
+    SetPunctuationChinese,
+    SetScriptTraditional,
+    SetScriptSimplified,
+}
+
+impl CandidateAction {
+    pub fn display_label(&self) -> &'static str {
+        match self {
+            Self::SetPunctuationEnglish => "⚙ 切换为英文符号",
+            Self::SetPunctuationChinese => "⚙ 切换为中文符号",
+            Self::SetScriptTraditional => "⚙ 切换为繁体输出",
+            Self::SetScriptSimplified => "⚙ 切换为简体输出",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiSegment {
+    pub raw: String,
+    pub text: String,
+    pub channel: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiCandidate {
+    pub text: String,
+    #[serde(default)]
+    pub display_text: Option<String>,
+    pub score: f64,
+    pub kind: String,
+    pub segments: Vec<UiSegment>,
+    #[serde(default)]
+    pub action: Option<CandidateAction>,
+}
+
+impl UiCandidate {
+    #[inline]
+    pub fn display_str(&self) -> &str {
+        self.display_text.as_deref().unwrap_or(self.text.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CandidateViewState {
+    pub visible: bool,
+    pub preedit: String,
+    pub committed_prefix: String,
+    pub remaining_raw: String,
+    pub candidates: Vec<UiCandidate>,
+    pub selected_in_page: usize,
+    pub page: usize,
+    pub total_pages: usize,
+    pub single_char_only: bool,
+    pub passthrough: bool,
+    pub mode_badge: String,
+    pub caret: [i32; 4],
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct RuntimeTouch {
+    pub x: f32,
+    pub y: f32,
+    #[serde(default)]
+    pub sigma: Option<f32>,
+}
+
+/// Platform-agnostic UI events emitted by `ZimeRuntime` to any platform frontend.
+#[derive(Debug, Clone)]
+pub enum RuntimeEvent {
+    CandidateChanged,
+    OpenSettings,
+    ToggleSoftKeyboard,
+    ShowContextMenu(i32, i32),
+    ConfigChanged,
+    ModeChanged,
+}
+
+/// Outcome of a single logical key test or key press processed by `ZimeRuntime`.
+#[derive(Debug, Clone, Default)]
+pub struct KeyOutcome {
+    pub eaten: bool,
+    pub commit: Option<String>,
+    pub preedit: Option<String>,
+    pub passthrough: bool,
+    pub wants_ctrl_alt_combos: bool,
+    /// True if a mode/config switch occurred (e.g., shortcut or inline setting candidate).
+    pub mode_changed: bool,
+}
+
+#[derive(Debug, Clone)]
+enum DisplayEntry {
+    Normal(usize),
+    Command(CandidateAction),
+}
+
+#[derive(Debug, Clone)]
+struct QueuedKey {
+    key: KeyCode,
+    ch: String,
+    mods: Modifiers,
+}
+
+/// Preloaded runtime bundle built off the main thread for instant cold-start boot.
+pub struct PreloadedRuntime {
+    pub config: RuntimeConfig,
+    pub assets: LoadedAssets,
+    pub user_store: UserProfileManager,
+}
+
+pub type SharedRuntime = Arc<Mutex<ZimeRuntime>>;
+
+/// Pure cross-platform ZIME runtime engine bridge.
+///
+/// Owns all I/O, asset loading, user dictionary/profile management, incremental page context,
+/// configurable shortcuts, punctuation/S2T modes, inline setting candidates, and IME composition
+/// state. Platform frontends (Windows TSF, macOS IMK, Linux Fcitx/IBus, mobile) interact with
+/// `ZimeRuntime` through platform-agnostic types.
+pub struct ZimeRuntime {
+    app_root: PathBuf,
+    packs_root: PathBuf,
+    config_path: PathBuf,
+    config: RuntimeConfig,
+    engine: Arc<ZimeEngine>,
+    dict_packs: DictPackManager,
+    emoji_mapper: EmojiMapper,
+    emoji_stamp: EmojiFilesStamp,
+    user_store: UserProfileManager,
+    context_mgr: Arc<ContextManager>,
+    comp: CompositionSession,
+    display_entries: Vec<DisplayEntry>,
+    page: usize,
+    selected_in_page: usize,
+    passthrough: bool,
+    caret: [i32; 4],
+    loading: bool,
+    loading_raw: String,
+    loading_queue: Vec<QueuedKey>,
+    shortcuts: ShortcutTracker,
+    paired_punct_open: HashMap<char, bool>,
+    last_paired_punct_key: Option<char>,
+    rolling_left: String,
+    active_right_context: String,
+    last_activity: Instant,
+    last_key_time: Instant,
+    event_notifier: Option<Arc<dyn Fn(RuntimeEvent) + Send + Sync>>,
+    context_trigger: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+}
+
+impl ZimeRuntime {
+    /// Resolve paths, load `zime_config.json` + mirror config, and initialize synchronously.
+    pub fn new() -> Result<Self, String> {
+        let (app_root, packs_root, config_path) = packs::locate_paths()?;
+        packs::load_mirror_config_from_dir(
+            config_path.parent().unwrap_or_else(|| app_root.as_path()),
+        );
+        let preloaded = Self::preload_blocking(&app_root, &packs_root, &config_path)?;
+        let mut rt = Self::from_preloaded(app_root, packs_root, config_path, preloaded);
+        rt.loading = false;
+        Ok(rt)
+    }
+
+    /// Create an instant non-blocking shell for cold-start boot (<10ms); call `preload_blocking`
+    /// on a background thread and finish via `finish_background_load`.
+    pub fn new_loading_shell() -> Result<(Self, PathBuf, PathBuf, PathBuf), String> {
+        let (app_root, packs_root, config_path) = packs::locate_paths()?;
+        packs::load_mirror_config_from_dir(
+            config_path.parent().unwrap_or_else(|| app_root.as_path()),
+        );
+        let config = Self::read_or_default_config(&app_root, &packs_root, &config_path);
+        let assets = AssetLoader::build_empty(config.engine.clone());
+        let user_store = UserProfileManager::load(
+            None,
+            config.engine.user_model.half_life_hours,
+            assets.engine.lexicon(),
+        );
+        let preloaded = PreloadedRuntime {
+            config,
+            assets,
+            user_store,
+        };
+        let mut rt = Self::from_preloaded(
+            app_root.clone(),
+            packs_root.clone(),
+            config_path.clone(),
+            preloaded,
+        );
+        rt.loading = true;
+        Ok((rt, app_root, packs_root, config_path))
+    }
+
+    /// Build an isolated runtime for unit tests from an explicit `RuntimeConfig` and `ZimeEngine`.
+    pub fn from_in_memory(
+        app_root: PathBuf,
+        config: RuntimeConfig,
+        engine: ZimeEngine,
+    ) -> Self {
+        let packs_root = app_root.join("packs");
+        let config_path = app_root.join("config").join("zime_config.json");
+        let engine_arc = Arc::new(engine);
+        let user_store = UserProfileManager::load(
+            None,
+            config.engine.user_model.half_life_hours,
+            engine_arc.lexicon(),
+        );
+        let preloaded = PreloadedRuntime {
+            config,
+            assets: LoadedAssets {
+                engine: engine_arc,
+                dict_packs: DictPackManager::new(),
+                emoji_mapper: EmojiMapper::new(),
+                emoji_stamp: Vec::new(),
+            },
+            user_store,
+        };
+        let mut rt = Self::from_preloaded(app_root, packs_root, config_path, preloaded);
+        rt.loading = false;
+        rt
+    }
+
+    fn read_or_default_config(
+        app_root: &Path,
+        packs_root: &Path,
+        config_path: &Path,
+    ) -> RuntimeConfig {
+        if config_path.exists() {
+            match RuntimeConfig::from_file(config_path) {
+                Ok(mut c) => {
+                    packs::normalize_config_paths_for_packs(&mut c.engine, packs_root, app_root);
+                    return c;
+                }
+                Err(e) => {
+                    log_line("BOOT", &format!("Failed to parse config, using empty: {}", e));
+                }
+            }
+        }
+        RuntimeConfig {
+            engine: packs::empty_unconfigured_config(app_root),
+            input: InputSettings::default(),
+        }
+    }
+
+    /// Perform all heavy disk/mmap/LM loading off the main thread.
+    pub fn preload_blocking(
+        app_root: &Path,
+        packs_root: &Path,
+        config_path: &Path,
+    ) -> Result<PreloadedRuntime, String> {
+        let config = Self::read_or_default_config(app_root, packs_root, config_path);
+        let assets = Self::load_assets_with_fallback(&config.engine, packs_root)?;
+        let profile_path = config
+            .engine
+            .user_model
+            .effective_profile_path()
+            .map(|p| AssetLoader::resolve_path(app_root, p));
+        let user_store = UserProfileManager::load(
+            profile_path,
+            config.engine.user_model.half_life_hours,
+            assets.engine.lexicon(),
+        );
+        Ok(PreloadedRuntime {
+            config,
+            assets,
+            user_store,
+        })
+    }
+
+    fn load_assets_with_fallback(
+        cfg: &EngineConfig,
+        packs_root: &Path,
+    ) -> Result<LoadedAssets, String> {
+        if cfg.zh_dicts.is_empty() {
+            return Ok(AssetLoader::build_empty(cfg.clone()));
+        }
+        match AssetLoader::load_all(cfg.clone(), packs_root) {
+            Ok(assets) => Ok(assets),
+            Err(e) => {
+                log_line("BOOT", &format!("Asset load fallback to empty engine: {}", e));
+                Ok(AssetLoader::build_empty(cfg.clone()))
+            }
+        }
+    }
+
+    fn from_preloaded(
+        app_root: PathBuf,
+        packs_root: PathBuf,
+        config_path: PathBuf,
+        pre: PreloadedRuntime,
+    ) -> Self {
+        let shortcuts = ShortcutTracker::from_settings(&pre.config.input.shortcuts);
+        let context_mgr = Arc::new(ContextManager::new());
+        if !pre.assets.emoji_mapper.is_empty() {
+            context_mgr.set_emoji_mapper(Some(Arc::new(pre.assets.emoji_mapper.clone())));
+        }
+        Self {
+            app_root,
+            packs_root,
+            config_path,
+            config: pre.config,
+            engine: pre.assets.engine,
+            dict_packs: pre.assets.dict_packs,
+            emoji_mapper: pre.assets.emoji_mapper,
+            emoji_stamp: pre.assets.emoji_stamp,
+            user_store: pre.user_store,
+            context_mgr,
+            comp: CompositionSession::new(PAGE_SIZE),
+            display_entries: Vec::new(),
+            page: 0,
+            selected_in_page: 0,
+            passthrough: false,
+            caret: [0; 4],
+            loading: false,
+            loading_raw: String::new(),
+            loading_queue: Vec::new(),
+            shortcuts,
+            paired_punct_open: HashMap::new(),
+            last_paired_punct_key: None,
+            rolling_left: String::new(),
+            active_right_context: String::new(),
+            last_activity: Instant::now() - Duration::from_secs(60),
+            last_key_time: Instant::now() - Duration::from_secs(60),
+            event_notifier: None,
+            context_trigger: None,
+        }
+    }
+
+    /// Install preloaded assets after background cold-start boot and replay any buffered keys.
+    /// Returns `(replayed_commit, replayed_preedit)` so the frontend can sync its active session.
+    pub fn finish_background_load(
+        &mut self,
+        pre: PreloadedRuntime,
+    ) -> (Option<String>, Option<String>) {
+        self.config = pre.config;
+        self.engine = pre.assets.engine;
+        self.dict_packs = pre.assets.dict_packs;
+        self.emoji_mapper = pre.assets.emoji_mapper;
+        self.emoji_stamp = pre.assets.emoji_stamp;
+        self.context_mgr.set_emoji_mapper(if self.emoji_mapper.is_empty() {
+            None
+        } else {
+            Some(Arc::new(self.emoji_mapper.clone()))
+        });
+        self.user_store = pre.user_store;
+        self.shortcuts.update_settings(&self.config.input.shortcuts);
+        self.loading = false;
+        self.loading_raw.clear();
+
+        let queued = std::mem::take(&mut self.loading_queue);
+        let mut combined_commit = String::new();
+        let mut last_preedit: Option<String> = None;
+
+        for qk in queued {
+            let out = self.process_key(qk.key, &qk.ch, qk.mods);
+            if let Some(c) = out.commit {
+                combined_commit.push_str(&c);
+            }
+            last_preedit = out.preedit;
+        }
+
+        self.emit(RuntimeEvent::ConfigChanged);
+        self.emit(RuntimeEvent::CandidateChanged);
+        events::publish(BusEvent::BootReady);
+        let commit_opt = if combined_commit.is_empty() {
+            None
+        } else {
+            Some(combined_commit)
+        };
+        (commit_opt, last_preedit)
+    }
+
+    pub fn abort_background_load(&mut self, err: &str) {
+        log_line("BOOT", &format!("Background load failed: {}", err));
+        self.loading = false;
+        self.loading_raw.clear();
+        self.loading_queue.clear();
+        self.emit(RuntimeEvent::CandidateChanged);
+        events::publish(BusEvent::BootReady);
+    }
+
+    // ---- Hooks & Accessors ----
+
+    pub fn set_event_notifier(&mut self, cb: Arc<dyn Fn(RuntimeEvent) + Send + Sync>) {
+        self.event_notifier = Some(cb);
+    }
+
+    pub fn set_context_trigger(&mut self, cb: Arc<dyn Fn(bool) + Send + Sync>) {
+        self.context_trigger = Some(cb);
+    }
+
+    fn emit(&self, ev: RuntimeEvent) {
+        match &ev {
+            RuntimeEvent::ConfigChanged => events::publish(BusEvent::ConfigChanged),
+            RuntimeEvent::ModeChanged => events::publish(BusEvent::InputStateChanged),
+            _ => {}
+        }
+        if let Some(cb) = &self.event_notifier {
+            cb(ev);
+        }
+    }
+
+    pub fn trigger_context_capture(&self, force: bool) {
+        if let Some(cb) = &self.context_trigger {
+            cb(force);
+        }
+    }
+
+    pub fn app_root(&self) -> &Path {
+        &self.app_root
+    }
+
+    pub fn packs_root(&self) -> PathBuf {
+        self.packs_root.clone()
+    }
+
+    pub fn config_dir(&self) -> PathBuf {
+        self.config_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| self.app_root.join("config"))
+    }
+
+    pub fn config(&self) -> &RuntimeConfig {
+        &self.config
+    }
+
+    pub fn engine(&self) -> &ZimeEngine {
+        &self.engine
+    }
+
+    pub fn engine_arc(&self) -> Arc<ZimeEngine> {
+        Arc::clone(&self.engine)
+    }
+
+    pub fn context_manager(&self) -> Arc<ContextManager> {
+        Arc::clone(&self.context_mgr)
+    }
+
+    pub fn keyboard_layout(&self) -> &KeyboardLayout {
+        self.engine.keyboard_layout()
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    pub fn is_passthrough(&self) -> bool {
+        self.passthrough
+    }
+
+    pub fn is_composing(&self) -> bool {
+        self.comp.is_active() || (self.loading && !self.loading_raw.is_empty())
+    }
+
+    pub fn wants_ctrl_alt_combos(&self) -> bool {
+        self.shortcuts.wants_ctrl_alt_combos()
+    }
+
+    pub fn is_context_enabled(&self) -> bool {
+        self.config.engine.context.enabled
+    }
+
+    pub fn is_recently_typing(&self) -> bool {
+        self.last_key_time.elapsed() < Duration::from_millis(900)
+    }
+
+    pub fn is_active_recently(&self) -> bool {
+        self.last_activity.elapsed() < Duration::from_secs(15)
+    }
+
+    pub fn has_left_context(&self) -> bool {
+        !self.rolling_left.is_empty()
+    }
+
+    pub fn touch_activity(&mut self) {
+        self.last_activity = Instant::now();
+    }
+
+    pub fn update_caret(&mut self, caret: [i32; 4]) {
+        self.caret = caret;
+        if self.is_composing() {
+            self.emit(RuntimeEvent::CandidateChanged);
+        }
+    }
+
+    /// True if dictionaries are loaded and ready to decode Chinese input.
+    pub fn is_ready_for_input(&self) -> bool {
+        !self.loading && self.engine.lexicon().zh_word_count() > 0
+    }
+
+    // ---- Read-only DecodeResources helper ----
+
+    fn make_decode_resources<'a>(
+        user_store: &'a UserProfileManager,
+        ctx_snap: &'a ContextIndex,
+        dict_packs: &'a DictPackManager,
+        emoji_mapper: &'a EmojiMapper,
+    ) -> DecodeResources<'a> {
+        DecodeResources {
+            user: Some(user_store.view()),
+            context: Some(ctx_snap),
+            dict_packs: Some(dict_packs.index()),
+            emoji: Some(emoji_mapper),
+            now_ts: user_store.effective_now_ts(),
+        }
+    }
+
+    /// Convert Simplified output text to Traditional when `ScriptMode::Traditional` is active.
+    #[inline]
+    fn convert_output_script(&self, text: &str) -> String {
+        match self.config.input.script_mode {
+            ScriptMode::Simplified => text.to_string(),
+            ScriptMode::Traditional => to_traditional(text).into_owned(),
+        }
+    }
+
+    /// Refresh core candidates and rebuild the merged `display_entries` list (injecting inline
+    /// setting command candidates right after matching `"英"`/`"中"`/`"繁"`/`"简"` when enabled).
+    fn refresh_composition(&mut self) {
+        let ctx_snap = self.context_mgr.snapshot();
+        let hint = ContextHint {
+            left_context: self.rolling_left.clone(),
+            right_context: self.active_right_context.clone(),
+            page_hotwords: Vec::new(),
+            page_text: String::new(),
+        };
+        self.comp.set_context(hint);
+        let res = Self::make_decode_resources(
+            &self.user_store,
+            &ctx_snap,
+            &self.dict_packs,
+            &self.emoji_mapper,
+        );
+        self.comp.refresh(&self.engine, &res);
+        self.rebuild_display_entries();
+    }
+
+    fn rebuild_display_entries(&mut self) {
+        self.display_entries.clear();
+        let all = self.comp.all_candidates();
+        if all.is_empty() {
+            self.page = 0;
+            self.selected_in_page = 0;
+            return;
+        }
+
+        let allow_inline = self.config.input.inline_setting_candidates
+            && self.comp.committed_text().is_empty();
+        let rem_len = self.comp.remaining_len();
+        let mut inserted_punct_en = false;
+        let mut inserted_punct_zh = false;
+        let mut inserted_trad = false;
+        let mut inserted_simp = false;
+
+        for (idx, cand) in all.iter().enumerate() {
+            self.display_entries.push(DisplayEntry::Normal(idx));
+
+            if allow_inline && cand.consumed_len == rem_len {
+                match cand.text.as_str() {
+                    "英" if !inserted_punct_en
+                        && self.config.input.punctuation_mode != PunctuationMode::English =>
+                    {
+                        self.display_entries
+                            .push(DisplayEntry::Command(CandidateAction::SetPunctuationEnglish));
+                        inserted_punct_en = true;
+                    }
+                    "中" if !inserted_punct_zh
+                        && self.config.input.punctuation_mode != PunctuationMode::Chinese =>
+                    {
+                        self.display_entries
+                            .push(DisplayEntry::Command(CandidateAction::SetPunctuationChinese));
+                        inserted_punct_zh = true;
+                    }
+                    "繁" if !inserted_trad
+                        && self.config.input.script_mode != ScriptMode::Traditional =>
+                    {
+                        self.display_entries
+                            .push(DisplayEntry::Command(CandidateAction::SetScriptTraditional));
+                        inserted_trad = true;
+                    }
+                    "简" if !inserted_simp
+                        && self.config.input.script_mode != ScriptMode::Simplified =>
+                    {
+                        self.display_entries
+                            .push(DisplayEntry::Command(CandidateAction::SetScriptSimplified));
+                        inserted_simp = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        self.clamp_page_and_selection();
+    }
+
+    fn total_pages(&self) -> usize {
+        if self.display_entries.is_empty() {
+            0
+        } else {
+            self.display_entries.len().div_ceil(PAGE_SIZE)
+        }
+    }
+
+    fn current_page_entry_range(&self) -> std::ops::Range<usize> {
+        let start = self.page * PAGE_SIZE;
+        if start >= self.display_entries.len() {
+            return 0..0;
+        }
+        let end = (start + PAGE_SIZE).min(self.display_entries.len());
+        start..end
+    }
+
+    fn clamp_page_and_selection(&mut self) {
+        let total = self.total_pages();
+        if total == 0 {
+            self.page = 0;
+            self.selected_in_page = 0;
+            return;
+        }
+        if self.page >= total {
+            self.page = total - 1;
+        }
+        let range = self.current_page_entry_range();
+        let len = range.len();
+        if len == 0 {
+            self.selected_in_page = 0;
+        } else if self.selected_in_page >= len {
+            self.selected_in_page = len - 1;
+        }
+    }
+
+    pub fn active_mode_badge(&self) -> String {
+        let base = if self.loading {
+            "加载中…"
+        } else if !self.is_ready_for_input() {
+            "未配置"
+        } else if self.config.engine.channels.shuangpin.enabled
+            && self.engine.sp_decoder().is_active()
+        {
+            match self.config.engine.shuangpin_scheme.as_str() {
+                "xiaohe" => "小鹤",
+                "ziranma" => "自然码",
+                "microsoft" => "微软",
+                "sougou" => "搜狗",
+                "abc" => "ABC",
+                other if !other.is_empty() => other,
+                _ => "双拼",
+            }
+        } else if self.config.engine.channels.quanpin.enabled {
+            "全拼"
+        } else {
+            "ZIME"
+        };
+
+        let mut badge = base.to_string();
+        if self.config.input.script_mode == ScriptMode::Traditional {
+            badge.push_str("·繁");
+        }
+        if self.config.input.punctuation_mode == PunctuationMode::English {
+            badge.push_str("·En标");
+        }
+        badge
+    }
+
+    pub fn view_state(&self) -> CandidateViewState {
+        if self.loading && !self.loading_raw.is_empty() {
+            return CandidateViewState {
+                visible: true,
+                preedit: format!("{}  (词库加载中…)", self.loading_raw),
+                committed_prefix: String::new(),
+                remaining_raw: self.loading_raw.clone(),
+                candidates: Vec::new(),
+                selected_in_page: 0,
+                page: 0,
+                total_pages: 0,
+                single_char_only: false,
+                passthrough: self.passthrough,
+                mode_badge: self.active_mode_badge(),
+                caret: self.caret,
+            };
+        }
+
+        if !self.comp.is_active() {
+            return CandidateViewState {
+                visible: false,
+                passthrough: self.passthrough,
+                mode_badge: self.active_mode_badge(),
+                caret: self.caret,
+                ..CandidateViewState::default()
+            };
+        }
+
+        let committed_prefix = self.convert_output_script(&self.comp.committed_text());
+        let highlighted_core_idx = {
+            let global_idx = self.page * PAGE_SIZE + self.selected_in_page;
+            match self.display_entries.get(global_idx) {
+                Some(DisplayEntry::Normal(idx)) => *idx,
+                Some(DisplayEntry::Command(_)) => self.display_entries[..global_idx]
+                    .iter()
+                    .rev()
+                    .find_map(|e| match e {
+                        DisplayEntry::Normal(idx) => Some(*idx),
+                        DisplayEntry::Command(_) => None,
+                    })
+                    .unwrap_or(0),
+                None => 0,
+            }
+        };
+        let raw_display = self.comp.formatted_preedit_for_candidate(
+            highlighted_core_idx,
+            '\'',
+            self.config.engine.syllable_separator,
+        );
+        let preedit = format!("{}{}", committed_prefix, raw_display);
+        let all = self.comp.all_candidates();
+        let range = self.current_page_entry_range();
+
+        let candidates: Vec<UiCandidate> = self.display_entries[range]
+            .iter()
+            .filter_map(|entry| match entry {
+                DisplayEntry::Normal(idx) => {
+                    let c = all.get(*idx)?;
+                    let conv_text = self.convert_output_script(&c.text);
+                    let conv_disp = c
+                        .display_text
+                        .as_deref()
+                        .map(|d| self.convert_output_script(d));
+                    let segments = c
+                        .segments
+                        .iter()
+                        .map(|s| UiSegment {
+                            raw: s.raw.clone(),
+                            text: self.convert_output_script(&s.text),
+                            channel: format!("{:?}", s.channel),
+                        })
+                        .collect();
+                    Some(UiCandidate {
+                        text: conv_text,
+                        display_text: conv_disp,
+                        score: c.score,
+                        kind: c.kind.label_zh().to_string(),
+                        segments,
+                        action: None,
+                    })
+                }
+                DisplayEntry::Command(action) => Some(UiCandidate {
+                    text: String::new(),
+                    display_text: Some(action.display_label().to_string()),
+                    score: 0.0,
+                    kind: "设置".to_string(),
+                    segments: Vec::new(),
+                    action: Some(*action),
+                }),
+            })
+            .collect();
+
+        CandidateViewState {
+            visible: true,
+            preedit,
+            committed_prefix,
+            remaining_raw: self.comp.remaining_raw(),
+            candidates,
+            selected_in_page: self.selected_in_page,
+            page: self.page,
+            total_pages: self.total_pages(),
+            single_char_only: self.comp.single_char_only(),
+            passthrough: self.passthrough,
+            mode_badge: self.active_mode_badge(),
+            caret: self.caret,
+        }
+    }
+
+    // ---- Context & Session Lifecycle ----
+
+    pub fn on_focus_in(&mut self, switched_session: bool) {
+        self.touch_activity();
+        self.shortcuts.disarm_modifier();
+        if switched_session {
+            if self.comp.is_active() {
+                self.log_comp_interrupt("focus_switch");
+            }
+            self.clear_composition();
+            self.rolling_left.clear();
+            self.active_right_context.clear();
+            self.paired_punct_open.clear();
+            self.last_paired_punct_key = None;
+            self.user_store.clear_recent_context();
+        }
+        self.trigger_context_capture(switched_session);
+    }
+
+    pub fn on_focus_out(&mut self) {
+        self.shortcuts.disarm_modifier();
+        if self.comp.is_active() {
+            self.log_comp_interrupt("focus_out");
+        }
+        self.clear_composition();
+        self.paired_punct_open.clear();
+        self.last_paired_punct_key = None;
+        self.user_store.flush_if_dirty();
+    }
+
+    pub fn on_reset(&mut self) {
+        self.shortcuts.disarm_modifier();
+        if self.comp.is_active() {
+            self.log_comp_interrupt("reset");
+        }
+        self.clear_composition();
+        self.paired_punct_open.clear();
+        self.last_paired_punct_key = None;
+    }
+
+    pub fn update_surrounding_context(&mut self, left: &str, right: &str) {
+        let lt = left
+            .trim_matches(|c: char| c == '\u{FEFF}' || c == '\u{200B}')
+            .trim_end();
+        let rt = right
+            .trim_matches(|c: char| c == '\u{FEFF}' || c == '\u{200B}')
+            .trim_start();
+        if !lt.is_empty() {
+            let chars: Vec<char> = lt.chars().collect();
+            let start = chars.len().saturating_sub(64);
+            self.rolling_left = chars[start..].iter().collect();
+            self.active_right_context = rt.to_string();
+        } else {
+            self.active_right_context.clear();
+        }
+    }
+
+    pub fn update_left_from_accessibility_if_idle(&mut self, left: &str) {
+        if self.comp.is_active() || !self.rolling_left.is_empty() {
+            return;
+        }
+        let lt = left
+            .trim_matches(|c: char| c == '\u{FEFF}' || c == '\u{200B}')
+            .trim_end();
+        if !lt.is_empty() {
+            let chars: Vec<char> = lt.chars().collect();
+            let start = chars.len().saturating_sub(64);
+            self.rolling_left = chars[start..].iter().collect();
+        }
+    }
+
+    pub fn set_manual_context(
+        &mut self,
+        left: &str,
+        right: &str,
+        page_text: &str,
+        hotwords: &[String],
+    ) {
+        self.rolling_left = left.to_string();
+        self.active_right_context = right.to_string();
+        self.context_mgr
+            .set_full(0, page_text, hotwords, &self.engine);
+        if self.comp.is_active() {
+            self.refresh_composition();
+            self.emit(RuntimeEvent::CandidateChanged);
+        }
+    }
+
+    pub fn clear_context(&mut self) {
+        self.rolling_left.clear();
+        self.active_right_context.clear();
+        self.user_store.clear_recent_context();
+        self.context_mgr.clear();
+        if self.comp.is_active() {
+            self.refresh_composition();
+            self.emit(RuntimeEvent::CandidateChanged);
+        }
+    }
+
+    fn append_rolling_left(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.rolling_left.push_str(text);
+        let count = self.rolling_left.chars().count();
+        if count > 64 {
+            let skip = count - 64;
+            if let Some((bidx, _)) = self.rolling_left.char_indices().nth(skip) {
+                self.rolling_left.drain(..bidx);
+            }
+        }
+    }
+
+    fn log_comp_interrupt(&self, reason: &str) {
+        log_line(
+            "COMP",
+            &format!(
+                "interrupt reason={} committed='{}' remaining='{}' page={}/{} sel={}",
+                reason,
+                self.comp.committed_text(),
+                self.comp.remaining_raw(),
+                self.page + 1,
+                self.total_pages(),
+                self.selected_in_page
+            ),
+        );
+    }
+
+    pub fn clear_composition(&mut self) {
+        let was_active = self.comp.is_active() || !self.loading_raw.is_empty();
+        self.comp.clear();
+        self.display_entries.clear();
+        self.page = 0;
+        self.selected_in_page = 0;
+        self.loading_raw.clear();
+        self.loading_queue.clear();
+        if was_active {
+            self.emit(RuntimeEvent::CandidateChanged);
+        }
+    }
+
+    // ---- Mode & Shortcut Execution ----
+
+    pub fn toggle_passthrough(&mut self) -> Option<String> {
+        let commit = if self.comp.is_active() {
+            self.log_comp_interrupt("toggle_passthrough");
+            let text = format!(
+                "{}{}",
+                self.convert_output_script(&self.comp.committed_text()),
+                self.comp.remaining_raw()
+            );
+            self.clear_composition();
+            if text.is_empty() {
+                None
+            } else {
+                Some(text)
+            }
+        } else {
+            None
+        };
+        self.passthrough = !self.passthrough;
+        self.paired_punct_open.clear();
+        self.last_paired_punct_key = None;
+        self.emit(RuntimeEvent::ModeChanged);
+        self.emit(RuntimeEvent::CandidateChanged);
+        commit
+    }
+
+    pub fn set_passthrough(&mut self, on: bool) {
+        if self.passthrough != on {
+            self.passthrough = on;
+            if on {
+                if self.comp.is_active() {
+                    self.log_comp_interrupt("set_passthrough");
+                }
+                self.clear_composition();
+            }
+            self.paired_punct_open.clear();
+            self.last_paired_punct_key = None;
+            self.emit(RuntimeEvent::ModeChanged);
+            self.emit(RuntimeEvent::CandidateChanged);
+        }
+    }
+
+    pub fn set_punctuation_mode(&mut self, mode: PunctuationMode) {
+        if self.config.input.punctuation_mode == mode {
+            return;
+        }
+        self.config.input.punctuation_mode = mode;
+        self.paired_punct_open.clear();
+        self.last_paired_punct_key = None;
+        self.persist_current_config();
+        if self.comp.is_active() {
+            self.rebuild_display_entries();
+        }
+        log_line("MODE", &format!("Punctuation mode -> {:?}", mode));
+        self.emit(RuntimeEvent::ConfigChanged);
+        self.emit(RuntimeEvent::ModeChanged);
+        self.emit(RuntimeEvent::CandidateChanged);
+    }
+
+    pub fn toggle_punctuation_mode(&mut self) {
+        let next = match self.config.input.punctuation_mode {
+            PunctuationMode::Chinese => PunctuationMode::English,
+            PunctuationMode::English => PunctuationMode::Chinese,
+        };
+        self.set_punctuation_mode(next);
+    }
+
+    pub fn set_script_mode(&mut self, mode: ScriptMode) {
+        if self.config.input.script_mode == mode {
+            return;
+        }
+        self.config.input.script_mode = mode;
+        self.persist_current_config();
+        if self.comp.is_active() {
+            self.rebuild_display_entries();
+        }
+        log_line("MODE", &format!("Script mode -> {:?}", mode));
+        self.emit(RuntimeEvent::ConfigChanged);
+        self.emit(RuntimeEvent::ModeChanged);
+        self.emit(RuntimeEvent::CandidateChanged);
+    }
+
+    pub fn toggle_script_mode(&mut self) {
+        let next = match self.config.input.script_mode {
+            ScriptMode::Simplified => ScriptMode::Traditional,
+            ScriptMode::Traditional => ScriptMode::Simplified,
+        };
+        self.set_script_mode(next);
+    }
+
+    pub fn set_numpad_decimal_always_english(&mut self, enabled: bool) {
+        if self.config.input.numpad_decimal_always_english == enabled {
+            return;
+        }
+        self.config.input.numpad_decimal_always_english = enabled;
+        self.persist_current_config();
+        log_line(
+            "MODE",
+            &format!("Numpad decimal always English -> {}", enabled),
+        );
+        self.emit(RuntimeEvent::ConfigChanged);
+        self.emit(RuntimeEvent::ModeChanged);
+    }
+
+    pub fn set_inline_setting_candidates(&mut self, enabled: bool) {
+        if self.config.input.inline_setting_candidates == enabled {
+            return;
+        }
+        self.config.input.inline_setting_candidates = enabled;
+        self.persist_current_config();
+        if self.comp.is_active() {
+            self.rebuild_display_entries();
+        }
+        log_line(
+            "MODE",
+            &format!("Inline setting candidates -> {}", enabled),
+        );
+        self.emit(RuntimeEvent::ConfigChanged);
+        self.emit(RuntimeEvent::ModeChanged);
+        self.emit(RuntimeEvent::CandidateChanged);
+    }
+
+    fn execute_shortcut_action(&mut self, action: ShortcutAction, eat: bool) -> KeyOutcome {
+        let commit = match action {
+            ShortcutAction::ToggleInputMode => self.toggle_passthrough(),
+            ShortcutAction::TogglePunctuationMode => {
+                self.toggle_punctuation_mode();
+                None
+            }
+            ShortcutAction::ToggleScriptMode => {
+                self.toggle_script_mode();
+                None
+            }
+        };
+        KeyOutcome {
+            eaten: eat,
+            commit,
+            preedit: if self.comp.is_active() {
+                Some(self.view_state().preedit)
+            } else {
+                None
+            },
+            passthrough: self.passthrough,
+            wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+            mode_changed: true,
+        }
+    }
+
+    fn execute_candidate_action(&mut self, action: CandidateAction) {
+        match action {
+            CandidateAction::SetPunctuationEnglish => {
+                self.set_punctuation_mode(PunctuationMode::English);
+            }
+            CandidateAction::SetPunctuationChinese => {
+                self.set_punctuation_mode(PunctuationMode::Chinese);
+            }
+            CandidateAction::SetScriptTraditional => {
+                self.set_script_mode(ScriptMode::Traditional);
+            }
+            CandidateAction::SetScriptSimplified => {
+                self.set_script_mode(ScriptMode::Simplified);
+            }
+        }
+        if self.comp.is_active() {
+            self.log_comp_interrupt(&format!("candidate_action({:?})", action));
+        }
+        self.clear_composition();
+    }
+
+    // ---- Punctuation Helpers ----
+
+    fn is_chinese_punctuation_active(&self) -> bool {
+        self.config.input.punctuation_mode == PunctuationMode::Chinese
+    }
+
+    /// Returns true when the key must emit a literal English symbol regardless of
+    /// `punctuation_mode` (currently: numpad decimal `.` when `numpad_decimal_always_english` is on).
+    #[inline]
+    fn is_forced_english_punctuation(&self, key: KeyCode, ch: char) -> bool {
+        self.config.input.numpad_decimal_always_english
+            && key == KeyCode::NumpadDecimal
+            && (ch == '.' || ch == '。')
+    }
+
+    fn is_paired_quote_symbols(syms: &[String]) -> bool {
+        if syms.len() < 2 {
+            return false;
+        }
+        matches!(
+            (syms[0].as_str(), syms[1].as_str()),
+            ("“", "”") | ("‘", "’") | ("「", "」") | ("『", "』")
+        )
+    }
+
+    fn default_zh_idle_punctuation(ch: char) -> Option<&'static [&'static str]> {
+        match ch {
+            '<' => Some(&["《"]),
+            '>' => Some(&["》"]),
+            '[' => Some(&["【"]),
+            ']' => Some(&["】"]),
+            '\\' => Some(&["、"]),
+            '(' => Some(&["（"]),
+            ')' => Some(&["）"]),
+            '"' => Some(&["“", "”"]),
+            '\'' => Some(&["‘", "’"]),
+            '^' => Some(&["……"]),
+            '_' => Some(&["——"]),
+            '$' => Some(&["￥"]),
+            '`' => Some(&["·"]),
+            ',' => Some(&["，"]),
+            '.' => Some(&["。"]),
+            '?' => Some(&["？"]),
+            '!' => Some(&["！"]),
+            ':' => Some(&["："]),
+            _ => None,
+        }
+    }
+
+    fn is_symbol_trigger(&self, ch: char) -> bool {
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        self.config
+            .engine
+            .symbol_map
+            .get(s)
+            .map(|list| !list.is_empty())
+            .unwrap_or(false)
+    }
+
+    fn is_syllable_separator(&self, ch: char) -> bool {
+        self.config.engine.syllable_separator == Some(ch)
+    }
+
+    fn is_direct_idle_punctuation(&self, ch: char) -> bool {
+        if !self.is_chinese_punctuation_active() {
+            return false;
+        }
+        if ch.is_ascii_alphanumeric() || ch.is_whitespace() || ch.is_control() || ch == ';' {
+            return false;
+        }
+        self.is_symbol_trigger(ch) || Self::default_zh_idle_punctuation(ch).is_some()
+    }
+
+    fn resolve_direct_idle_punctuation(&mut self, ch: char) -> Option<String> {
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        let syms_owned: Vec<String> = if let Some(list) = self.config.engine.symbol_map.get(s) {
+            list.clone()
+        } else if let Some(def) = Self::default_zh_idle_punctuation(ch) {
+            def.iter().map(|x| (*x).to_string()).collect()
+        } else {
+            return None;
+        };
+        if syms_owned.is_empty() {
+            return None;
+        }
+        if Self::is_paired_quote_symbols(&syms_owned) {
+            let is_open = self.paired_punct_open.entry(ch).or_insert(false);
+            let out = if !*is_open {
+                *is_open = true;
+                syms_owned[0].clone()
+            } else {
+                *is_open = false;
+                syms_owned[1].clone()
+            };
+            self.last_paired_punct_key = Some(ch);
+            Some(out)
+        } else {
+            self.last_paired_punct_key = None;
+            Some(syms_owned[0].clone())
+        }
+    }
+
+    fn rollback_paired_punct_on_backspace(&mut self) {
+        if let Some(ch) = self.last_paired_punct_key.take() {
+            if let Some(open_flag) = self.paired_punct_open.get_mut(&ch) {
+                *open_flag = !*open_flag;
+            }
+        }
+    }
+
+    fn is_direct_commit_punctuation_while_composing(&self, ch: char) -> bool {
+        if ch.is_ascii_alphanumeric() || ch.is_whitespace() || ch.is_control() {
+            return false;
+        }
+        if self.is_syllable_separator(ch) {
+            return false;
+        }
+        if !self.is_chinese_punctuation_active() {
+            // In English punctuation mode, ANY non-control printable punctuation key (including
+            // `,`, `.`, `;`, etc.) commits composition + appends the literal English punctuation!
+            return true;
+        }
+        if ch == ';' {
+            return false;
+        }
+        !self.is_symbol_trigger(ch)
+    }
+
+    fn resolve_commit_punctuation(&mut self, ch: char) -> String {
+        if !self.is_chinese_punctuation_active() {
+            return ch.to_string();
+        }
+        self.resolve_direct_idle_punctuation(ch)
+            .unwrap_or_else(|| ch.to_string())
+    }
+
+    fn t9_numpad_digit(&self, key: KeyCode) -> Option<char> {
+        let d = match key {
+            KeyCode::Numpad(n) if n <= 9 => (b'0' + n) as char,
+            _ => return None,
+        };
+        if self.config.engine.spatial.key_groups.contains_key(&d) {
+            Some(d)
+        } else {
+            None
+        }
+    }
+
+    // ---- Two-phase Key Handling (TestKey + ProcessKey) ----
+
+    /// Phase 1: Test whether `key` should be eaten by the IME (and handle lone modifier taps /
+    /// combo shortcuts immediately).
+    pub fn test_key(
+        &mut self,
+        key: KeyCode,
+        ch_str: &str,
+        mods: Modifiers,
+        down: bool,
+    ) -> KeyOutcome {
+        self.touch_activity();
+
+        // Check configured shortcuts (lone modifier taps on UP, combo shortcuts on DOWN)
+        if let Some(action) = self.shortcuts.observe_key(key, mods, down) {
+            let eat = key.as_modifier_key().is_none();
+            return self.execute_shortcut_action(action, eat);
+        }
+
+        // Modifier keys themselves are never eaten
+        if key.as_modifier_key().is_some() || !down {
+            return KeyOutcome {
+                eaten: false,
+                passthrough: self.passthrough,
+                wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+                ..KeyOutcome::default()
+            };
+        }
+
+        // Unmatched Ctrl/Alt combos pass straight through to the app
+        if mods.ctrl || mods.alt {
+            return KeyOutcome {
+                eaten: false,
+                passthrough: self.passthrough,
+                wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+                ..KeyOutcome::default()
+            };
+        }
+
+        // Idle Enter/Backspace rolling-left & context trigger maintenance
+        if !self.is_composing() {
+            if key == KeyCode::Backspace {
+                self.rolling_left.pop();
+                self.rollback_paired_punct_on_backspace();
+            } else if key == KeyCode::Enter {
+                self.rolling_left.clear();
+                self.active_right_context.clear();
+                self.last_paired_punct_key = None;
+                self.trigger_context_capture(false);
+            }
+        }
+
+        let eaten = self.should_eat_key(key, ch_str, mods);
+        KeyOutcome {
+            eaten,
+            passthrough: self.passthrough,
+            wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+            ..KeyOutcome::default()
+        }
+    }
+
+    /// Handle a standalone modifier tap reported from a fallback OS hook (e.g. `WH_KEYBOARD_LL`).
+    pub fn handle_external_modifier_tap(&mut self, mk: ModifierKey) -> Option<KeyOutcome> {
+        let action = self.shortcuts.observe_external_modifier_tap(mk)?;
+        Some(self.execute_shortcut_action(action, false))
+    }
+
+    pub fn should_eat_key(&self, key: KeyCode, ch_str: &str, mods: Modifiers) -> bool {
+        if self.passthrough || mods.ctrl || mods.alt {
+            return false;
+        }
+        if self.loading {
+            return self.should_eat_key_while_loading(key, ch_str, mods);
+        }
+        if !self.is_ready_for_input() {
+            return false;
+        }
+
+        let composing = self.comp.is_active();
+        if self.t9_numpad_digit(key).is_some() {
+            return true;
+        }
+
+        if composing {
+            match key {
+                KeyCode::Space
+                | KeyCode::Enter
+                | KeyCode::Backspace
+                | KeyCode::Escape
+                | KeyCode::Tab
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::PageUp
+                | KeyCode::PageDown => return true,
+                KeyCode::SingleQuote
+                | KeyCode::Minus
+                | KeyCode::Equal
+                | KeyCode::LeftBracket
+                | KeyCode::RightBracket
+                    if !mods.shift =>
+                {
+                    return true;
+                }
+                KeyCode::Digit(1..=9) if !mods.shift => return true,
+                _ => {}
+            }
+        }
+
+        let ch = match ch_str.chars().next() {
+            Some(c) if ch_str.chars().count() == 1 => c,
+            _ => return false,
+        };
+
+        if ch.is_ascii_alphabetic() {
+            return composing || (!mods.shift && ch.is_ascii_lowercase());
+        }
+        if ch.is_ascii_digit() {
+            return composing;
+        }
+        if !composing {
+            if self.is_forced_english_punctuation(key, ch) {
+                return false;
+            }
+            if ch == ';' {
+                return self.is_chinese_punctuation_active();
+            }
+            return self.is_direct_idle_punctuation(ch);
+        }
+
+        // Composing printable punctuation/symbol
+        if self.is_forced_english_punctuation(key, ch) {
+            return true;
+        }
+        if ch == ';' || self.is_syllable_separator(ch) || self.is_symbol_trigger(ch) {
+            return true;
+        }
+        self.is_direct_commit_punctuation_while_composing(ch)
+    }
+
+    fn should_eat_key_while_loading(&self, key: KeyCode, ch_str: &str, mods: Modifiers) -> bool {
+        let composing = !self.loading_raw.is_empty();
+        if composing {
+            match key {
+                KeyCode::Space | KeyCode::Enter | KeyCode::Backspace | KeyCode::Escape => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if let Some(ch) = ch_str.chars().next() {
+            if ch_str.chars().count() == 1 && ch.is_ascii_alphabetic() {
+                return composing || !mods.shift;
+            }
+        }
+        false
+    }
+
+    /// Phase 2: Process an eaten key press and return commit/preedit updates.
+    pub fn process_key(&mut self, key: KeyCode, ch_str: &str, mods: Modifiers) -> KeyOutcome {
+        self.touch_activity();
+
+        if self.passthrough || mods.ctrl || mods.alt {
+            return KeyOutcome {
+                eaten: false,
+                passthrough: self.passthrough,
+                wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+                ..KeyOutcome::default()
+            };
+        }
+
+        // CRITICAL: TSF hosts (especially Chromium/Electron/WorkBuddy/WinUI) may invoke
+        // `OnKeyDown` (`process_key`) even when `OnTestKeyDown` returned `eaten = false`, or
+        // directly without calling `OnTestKeyDown`. Re-check `should_eat_key` here so non-IME
+        // keys (Backspace, Enter, Space, digits, English punctuation, unmapped symbols, etc.)
+        // are NEVER hijacked into composition mode!
+        if !self.should_eat_key(key, ch_str, mods) {
+            return KeyOutcome {
+                eaten: false,
+                passthrough: self.passthrough,
+                wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+                ..KeyOutcome::default()
+            };
+        }
+
+        self.last_key_time = Instant::now();
+
+        if self.loading {
+            return self.process_key_while_loading(key, ch_str, mods);
+        }
+
+        if !self.is_ready_for_input() {
+            return KeyOutcome {
+                eaten: false,
+                passthrough: self.passthrough,
+                wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+                ..KeyOutcome::default()
+            };
+        }
+
+        // T9 Numpad key-group support
+        if let Some(d) = self.t9_numpad_digit(key) {
+            let tok = InputToken::PhysicalKey {
+                key: d,
+                timestamp_ms: None,
+            };
+            self.append_token_and_refresh(tok);
+            return self.preedit_outcome();
+        }
+
+        if self.comp.is_active() {
+            match key {
+                KeyCode::Space => return self.select_page_slot(self.selected_in_page),
+                KeyCode::Enter => {
+                    if mods.shift {
+                        return self.select_global_entry(0);
+                    }
+                    let committed_simp = self.comp.committed_text();
+                    let raw_tail = self.comp.remaining_raw();
+                    let committed_out = self.convert_output_script(&committed_simp);
+                    let final_text = format!("{}{}", committed_out, raw_tail);
+                    if committed_simp.is_empty() && raw_tail.len() >= 2 {
+                        self.user_store
+                            .record_raw_english(&self.engine, &raw_tail, &self.rolling_left);
+                        self.user_store.autosave_if_due();
+                    }
+                    self.log_comp_interrupt("enter_raw");
+                    self.clear_composition();
+                    self.append_rolling_left(&final_text);
+                    return self.commit_outcome(final_text);
+                }
+                KeyCode::Backspace => {
+                    let prev_committed = self.comp.committed_text();
+                    let prev_remaining = self.comp.remaining_raw();
+                    let ctx_snap = self.context_mgr.snapshot();
+                    let res = Self::make_decode_resources(
+            &self.user_store,
+            &ctx_snap,
+            &self.dict_packs,
+            &self.emoji_mapper,
+        );
+                    self.comp.backspace(&self.engine, &res);
+                    let new_committed = self.comp.committed_text();
+                    if new_committed != prev_committed || !self.comp.is_active() {
+                        log_line(
+                            "COMP",
+                            &format!(
+                                "backspace committed='{}'->'{}' remaining='{}'->'{}' active={}",
+                                prev_committed,
+                                new_committed,
+                                prev_remaining,
+                                self.comp.remaining_raw(),
+                                self.comp.is_active()
+                            ),
+                        );
+                    }
+                    self.page = 0;
+                    self.selected_in_page = 0;
+                    self.rebuild_display_entries();
+                    self.emit(RuntimeEvent::CandidateChanged);
+                    return self.preedit_outcome();
+                }
+                KeyCode::Escape => {
+                    self.log_comp_interrupt("escape");
+                    self.clear_composition();
+                    return KeyOutcome {
+                        eaten: true,
+                        passthrough: self.passthrough,
+                        wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+                        ..KeyOutcome::default()
+                    };
+                }
+                KeyCode::SingleQuote if !mods.shift => {
+                    let ctx_snap = self.context_mgr.snapshot();
+                    let res = Self::make_decode_resources(
+            &self.user_store,
+            &ctx_snap,
+            &self.dict_packs,
+            &self.emoji_mapper,
+        );
+                    self.comp.toggle_single_char_only(&self.engine, &res);
+                    self.page = 0;
+                    self.selected_in_page = 0;
+                    self.rebuild_display_entries();
+                    self.emit(RuntimeEvent::CandidateChanged);
+                    return self.preedit_outcome();
+                }
+                KeyCode::Down | KeyCode::Right | KeyCode::Tab => {
+                    self.move_selection(1);
+                    return self.preedit_outcome();
+                }
+                KeyCode::Up | KeyCode::Left => {
+                    self.move_selection(-1);
+                    return self.preedit_outcome();
+                }
+                KeyCode::Equal | KeyCode::RightBracket | KeyCode::PageDown if !mods.shift => {
+                    self.turn_page(1);
+                    return self.preedit_outcome();
+                }
+                KeyCode::Minus | KeyCode::LeftBracket | KeyCode::PageUp if !mods.shift => {
+                    self.turn_page(-1);
+                    return self.preedit_outcome();
+                }
+                KeyCode::Digit(d @ 1..=9) if !mods.shift => {
+                    return self.select_page_slot((d - 1) as usize);
+                }
+                _ => {}
+            }
+        }
+
+        let Some(ch) = ch_str.chars().next().filter(|_| ch_str.chars().count() == 1) else {
+            return KeyOutcome {
+                eaten: false,
+                passthrough: self.passthrough,
+                wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+                ..KeyOutcome::default()
+            };
+        };
+
+        // Forced English punctuation while composing (e.g. Numpad `.` when `numpad_decimal_always_english`
+        // is enabled): commit active composition and append literal ASCII `.` directly.
+        if self.comp.is_active() && self.is_forced_english_punctuation(key, ch) {
+            let committed_body = self.commit_active_for_punctuation();
+            let combined = format!("{}.", committed_body);
+            self.append_rolling_left(&combined);
+            return self.commit_outcome(combined);
+        }
+
+        // Idle direct punctuation (only active in Chinese punctuation mode)
+        if !self.comp.is_active() && self.is_direct_idle_punctuation(ch) {
+            if let Some(out_sym) = self.resolve_direct_idle_punctuation(ch) {
+                self.append_rolling_left(&out_sym);
+                return self.commit_outcome(out_sym);
+            }
+        }
+
+        // Composing direct-commit punctuation (e.g. English punctuation mode `,`/`.` or unmapped Chinese punct)
+        if self.comp.is_active() && self.is_direct_commit_punctuation_while_composing(ch) {
+            let committed_body = self.commit_active_for_punctuation();
+            let punct = self.resolve_commit_punctuation(ch);
+            let combined = format!("{}{}", committed_body, punct);
+            self.append_rolling_left(&combined);
+            return self.commit_outcome(combined);
+        }
+
+        // Defense-in-depth: never feed control or whitespace characters into composition tokens
+        if ch.is_control() || ch.is_whitespace() {
+            return KeyOutcome {
+                eaten: false,
+                passthrough: self.passthrough,
+                wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+                ..KeyOutcome::default()
+            };
+        }
+
+        // Normal composition token append (letters, digits while composing, `;` / mapped symbols in CN punct mode)
+        let tok = InputToken::PhysicalKey {
+            key: ch,
+            timestamp_ms: None,
+        };
+        self.append_token_and_refresh(tok);
+        self.preedit_outcome()
+    }
+
+    fn process_key_while_loading(
+        &mut self,
+        key: KeyCode,
+        ch_str: &str,
+        mods: Modifiers,
+    ) -> KeyOutcome {
+        match key {
+            KeyCode::Escape => {
+                self.loading_raw.clear();
+                self.loading_queue.clear();
+                self.emit(RuntimeEvent::CandidateChanged);
+                return KeyOutcome {
+                    eaten: true,
+                    passthrough: self.passthrough,
+                    wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+                    ..KeyOutcome::default()
+                };
+            }
+            KeyCode::Backspace if !self.loading_raw.is_empty() => {
+                self.loading_raw.pop();
+                self.loading_queue.pop();
+                self.emit(RuntimeEvent::CandidateChanged);
+                return KeyOutcome {
+                    eaten: true,
+                    preedit: if self.loading_raw.is_empty() {
+                        None
+                    } else {
+                        Some(self.loading_raw.clone())
+                    },
+                    passthrough: self.passthrough,
+                    wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+                    ..KeyOutcome::default()
+                };
+            }
+            _ => {}
+        }
+
+        if let Some(ch) = ch_str.chars().next().filter(|_| ch_str.chars().count() == 1) {
+            if ch.is_ascii_alphabetic() {
+                self.loading_raw.push(ch);
+                self.loading_queue.push(QueuedKey {
+                    key,
+                    ch: ch_str.to_string(),
+                    mods,
+                });
+                self.emit(RuntimeEvent::CandidateChanged);
+                return KeyOutcome {
+                    eaten: true,
+                    preedit: Some(self.loading_raw.clone()),
+                    passthrough: self.passthrough,
+                    wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+                    ..KeyOutcome::default()
+                };
+            }
+        }
+        self.loading_queue.push(QueuedKey {
+            key,
+            ch: ch_str.to_string(),
+            mods,
+        });
+        KeyOutcome {
+            eaten: true,
+            preedit: if self.loading_raw.is_empty() {
+                None
+            } else {
+                Some(self.loading_raw.clone())
+            },
+            passthrough: self.passthrough,
+            wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+            ..KeyOutcome::default()
+        }
+    }
+
+    fn append_token_and_refresh(&mut self, tok: InputToken) {
+        let ctx_snap = self.context_mgr.snapshot();
+        let hint = ContextHint {
+            left_context: self.rolling_left.clone(),
+            right_context: self.active_right_context.clone(),
+            page_hotwords: Vec::new(),
+            page_text: String::new(),
+        };
+        self.comp.set_context(hint);
+        let res = Self::make_decode_resources(
+            &self.user_store,
+            &ctx_snap,
+            &self.dict_packs,
+            &self.emoji_mapper,
+        );
+        if self.comp.is_active() {
+            self.comp.append_tokens(&[tok], &self.engine, &res);
+        } else {
+            self.comp.start_tokens(vec![tok], &self.engine, &res);
+        }
+        self.page = 0;
+        self.selected_in_page = 0;
+        self.rebuild_display_entries();
+        self.emit(RuntimeEvent::CandidateChanged);
+    }
+
+    fn commit_active_for_punctuation(&mut self) -> String {
+        self.log_comp_interrupt("punct_commit");
+        if let Some(DisplayEntry::Normal(core_idx)) = self
+            .display_entries
+            .get(self.page * PAGE_SIZE + self.selected_in_page)
+            .cloned()
+        {
+            if let Some(cand) = self.comp.all_candidates().get(core_idx).cloned() {
+                if cand.consumed_len >= self.comp.remaining_len() {
+                    let mut segs = self.comp.committed_segments().to_vec();
+                    segs.extend(cand.segments.iter().cloned());
+                    let simp_text: String = segs.iter().map(|s| s.text.as_str()).collect();
+                    let left_opt = if self.rolling_left.is_empty() {
+                        None
+                    } else {
+                        Some(self.rolling_left.as_str())
+                    };
+                    self.user_store
+                        .record_commit_segments(&self.engine, &segs, left_opt, false);
+                    self.user_store.autosave_if_due();
+                    self.clear_composition();
+                    return self.convert_output_script(&simp_text);
+                }
+            }
+        }
+        // Fallback: select candidate 0 if available, else raw text
+        let fallback_text = if let Some(first) = self.comp.all_candidates().first().cloned() {
+            let mut segs = self.comp.committed_segments().to_vec();
+            segs.extend(first.segments.iter().cloned());
+            let simp_text: String = segs.iter().map(|s| s.text.as_str()).collect();
+            let left_opt = if self.rolling_left.is_empty() {
+                None
+            } else {
+                Some(self.rolling_left.as_str())
+            };
+            self.user_store
+                .record_commit_segments(&self.engine, &segs, left_opt, false);
+            self.user_store.autosave_if_due();
+            self.convert_output_script(&simp_text)
+        } else {
+            format!(
+                "{}{}",
+                self.convert_output_script(&self.comp.committed_text()),
+                self.comp.remaining_raw()
+            )
+        };
+        self.clear_composition();
+        fallback_text
+    }
+
+    pub fn select_page_slot(&mut self, slot_in_page: usize) -> KeyOutcome {
+        let global_idx = self.page * PAGE_SIZE + slot_in_page;
+        self.select_global_entry(global_idx)
+    }
+
+    fn select_global_entry(&mut self, display_idx: usize) -> KeyOutcome {
+        let Some(entry) = self.display_entries.get(display_idx).cloned() else {
+            return self.preedit_outcome();
+        };
+
+        match entry {
+            DisplayEntry::Command(action) => {
+                self.execute_candidate_action(action);
+                KeyOutcome {
+                    eaten: true,
+                    commit: None,
+                    preedit: None,
+                    passthrough: self.passthrough,
+                    wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+                    mode_changed: true,
+                }
+            }
+            DisplayEntry::Normal(core_idx) => {
+                let ctx_snap = self.context_mgr.snapshot();
+                let res = Self::make_decode_resources(
+            &self.user_store,
+            &ctx_snap,
+            &self.dict_packs,
+            &self.emoji_mapper,
+        );
+                match self.comp.select_global(core_idx, &self.engine, &res) {
+                    SelectOutcome::Finished {
+                        final_text,
+                        segments,
+                        from_partial_selection,
+                    } => {
+                        if from_partial_selection {
+                            log_line(
+                                "COMP",
+                                &format!(
+                                    "partial_finish text='{}' segs={}",
+                                    final_text,
+                                    segments.len()
+                                ),
+                            );
+                        }
+                        let left_opt = if self.rolling_left.is_empty() {
+                            None
+                        } else {
+                            Some(self.rolling_left.as_str())
+                        };
+                        self.user_store.record_commit_segments_with_emoji(
+                            &self.engine,
+                            &segments,
+                            left_opt,
+                            from_partial_selection,
+                            Some(&self.emoji_mapper),
+                        );
+                        self.user_store.autosave_if_due();
+                        self.display_entries.clear();
+                        self.page = 0;
+                        self.selected_in_page = 0;
+                        let out_text = self.convert_output_script(&final_text);
+                        self.append_rolling_left(&final_text);
+                        self.emit(RuntimeEvent::CandidateChanged);
+                        self.commit_outcome(out_text)
+                    }
+                    SelectOutcome::Partial {
+                        selected_text,
+                        committed_so_far,
+                        remaining_tokens,
+                    } => {
+                        log_line(
+                            "COMP",
+                            &format!(
+                                "partial_select selected='{}' committed='{}' remaining='{}' rem_tokens={} page={} sel={}",
+                                selected_text,
+                                committed_so_far,
+                                self.comp.remaining_raw(),
+                                remaining_tokens,
+                                self.page + 1,
+                                self.selected_in_page
+                            ),
+                        );
+                        self.page = 0;
+                        self.selected_in_page = 0;
+                        self.rebuild_display_entries();
+                        self.emit(RuntimeEvent::CandidateChanged);
+                        self.preedit_outcome()
+                    }
+                    SelectOutcome::InvalidIndex => {
+                        log_line(
+                            "COMP",
+                            &format!(
+                                "select_invalid display_idx={} core_idx={} total_cands={} committed='{}' remaining='{}'",
+                                display_idx,
+                                core_idx,
+                                self.comp.all_candidates().len(),
+                                self.comp.committed_text(),
+                                self.comp.remaining_raw()
+                            ),
+                        );
+                        self.preedit_outcome()
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        let total_pages = self.total_pages();
+        if total_pages == 0 {
+            return;
+        }
+        let page_len = self.current_page_entry_range().len();
+        if page_len == 0 {
+            return;
+        }
+        if delta > 0 {
+            if self.selected_in_page + 1 < page_len {
+                self.selected_in_page += 1;
+            } else if self.page + 1 < total_pages {
+                self.page += 1;
+                self.selected_in_page = 0;
+            }
+        } else if delta < 0 {
+            if self.selected_in_page > 0 {
+                self.selected_in_page -= 1;
+            } else if self.page > 0 {
+                self.page -= 1;
+                self.selected_in_page = self.current_page_entry_range().len().saturating_sub(1);
+            }
+        }
+        self.emit(RuntimeEvent::CandidateChanged);
+    }
+
+    pub fn turn_page(&mut self, delta: isize) -> bool {
+        let total = self.total_pages();
+        if total == 0 {
+            return false;
+        }
+        let changed = if delta > 0 && self.page + 1 < total {
+            self.page += 1;
+            true
+        } else if delta < 0 && self.page > 0 {
+            self.page -= 1;
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.selected_in_page = 0;
+            self.clamp_page_and_selection();
+            self.emit(RuntimeEvent::CandidateChanged);
+        }
+        changed
+    }
+
+    fn preedit_outcome(&self) -> KeyOutcome {
+        KeyOutcome {
+            eaten: true,
+            commit: None,
+            preedit: if self.comp.is_active() {
+                Some(self.view_state().preedit)
+            } else {
+                None
+            },
+            passthrough: self.passthrough,
+            wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+            mode_changed: false,
+        }
+    }
+
+    fn commit_outcome(&self, text: String) -> KeyOutcome {
+        KeyOutcome {
+            eaten: true,
+            commit: Some(text),
+            preedit: None,
+            passthrough: self.passthrough,
+            wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+            mode_changed: false,
+        }
+    }
+
+    // ---- Touch / Soft-Keyboard Decoding ----
+
+    pub fn push_soft_touch(&mut self, touch: RuntimeTouch) -> KeyOutcome {
+        self.touch_activity();
+        self.last_key_time = Instant::now();
+        if !self.is_ready_for_input() {
+            return KeyOutcome {
+                eaten: false,
+                passthrough: self.passthrough,
+                wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+                ..KeyOutcome::default()
+            };
+        }
+        let tok = InputToken::TouchPoint {
+            x: touch.x as f64,
+            y: touch.y as f64,
+            sigma: touch.sigma.map(|s| s as f64),
+            timestamp_ms: None,
+        };
+        self.append_token_and_refresh(tok);
+        self.preedit_outcome()
+    }
+
+    // ---- Config, Reload, Reset, Packs, User Profiles & Stats ----
+
+    fn persist_current_config(&self) {
+        let _ = self.config.save_to_file(&self.config_path);
+    }
+
+    fn resolve_asset_path(&self, raw: &str) -> PathBuf {
+        let pb = Path::new(raw.trim());
+        if pb.is_absolute() {
+            pb.to_path_buf()
+        } else {
+            self.packs_root.join(pb)
+        }
+    }
+
+    fn validate_configured_asset_paths(&self, cfg: &EngineConfig) -> Result<(), String> {
+        for p in &cfg.zh_dicts {
+            let resolved = self.resolve_asset_path(p);
+            if !resolved.exists() {
+                return Err(format!("找不到中文词库文件: {}", resolved.display()));
+            }
+        }
+        for p in &cfg.en_dicts {
+            let resolved = self.resolve_asset_path(p);
+            if !resolved.exists() {
+                return Err(format!("找不到英文词库文件: {}", resolved.display()));
+            }
+        }
+        if let Some(p) = &cfg.lm_bin {
+            if !p.trim().is_empty() {
+                let resolved = self.resolve_asset_path(p);
+                if !resolved.exists() {
+                    return Err(format!("找不到词级 N-gram 模型文件: {}", resolved.display()));
+                }
+            }
+        }
+        if let Some(p) = &cfg.char_lm_bin {
+            if !p.trim().is_empty() {
+                let resolved = self.resolve_asset_path(p);
+                if !resolved.exists() {
+                    return Err(format!("找不到字级 N-gram 模型文件: {}", resolved.display()));
+                }
+            }
+        }
+        if let Some(p) = &cfg.corpus_path {
+            if !p.trim().is_empty() {
+                let resolved = self.resolve_asset_path(p);
+                if !resolved.exists() {
+                    return Err(format!("找不到回退语料文件: {}", resolved.display()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn needs_model_reload(old: &EngineConfig, new: &EngineConfig) -> bool {
+        old.zh_dicts != new.zh_dicts
+            || old.en_dicts != new.en_dicts
+            || old.lm_bin != new.lm_bin
+            || old.char_lm_bin != new.char_lm_bin
+            || old.corpus_path != new.corpus_path
+            || old.jianpin_min_freq != new.jianpin_min_freq
+    }
+
+    pub fn apply_config(&mut self, new_config: RuntimeConfig) -> Result<(), String> {
+        self.apply_config_inner(new_config, false)
+    }
+
+    fn apply_config_inner(
+        &mut self,
+        mut new_config: RuntimeConfig,
+        force_reload_emoji: bool,
+    ) -> Result<(), String> {
+        packs::normalize_config_paths_for_packs(
+            &mut new_config.engine,
+            &self.packs_root,
+            &self.app_root,
+        );
+        if Self::needs_model_reload(&self.config.engine, &new_config.engine) {
+            return self.reload_engine(new_config);
+        }
+
+        // Sync user profile path & half-life if changed
+        let prev_profile_raw = self
+            .config
+            .engine
+            .user_model
+            .effective_profile_path()
+            .map(|s| s.to_string());
+        let next_profile_raw = new_config
+            .engine
+            .user_model
+            .effective_profile_path()
+            .map(|s| s.to_string());
+        if prev_profile_raw != next_profile_raw {
+            if let Some(raw) = &next_profile_raw {
+                let target = AssetLoader::resolve_path(&self.app_root, raw);
+                let _ = self.user_store.switch_profile(
+                    target,
+                    new_config.engine.user_model.half_life_hours,
+                    false,
+                    self.engine.lexicon(),
+                );
+            } else {
+                let _ = self.user_store.use_in_memory(
+                    new_config.engine.user_model.half_life_hours,
+                    false,
+                    self.engine.lexicon(),
+                );
+            }
+        } else if (self.user_store.profile().half_life_hours
+            - new_config.engine.user_model.half_life_hours)
+            .abs()
+            > 1e-6
+        {
+            self.user_store.set_half_life_hours(
+                new_config.engine.user_model.half_life_hours,
+                self.engine.lexicon(),
+            );
+        }
+
+        // Reload dict packs or emoji dicts if their configured lists or file contents changed
+        let reload_packs = self.config.engine.dict_packs.packs != new_config.engine.dict_packs.packs
+            || (self.config.engine.dict_packs.max_boost_per_edge
+                - new_config.engine.dict_packs.max_boost_per_edge)
+                .abs()
+                > 1e-6;
+        let next_emoji_stamp = AssetLoader::emoji_files_stamp(&new_config.engine, &self.packs_root);
+        let reload_emoji = force_reload_emoji
+            || self.config.engine.emoji.dict_paths != new_config.engine.emoji.dict_paths
+            || self.emoji_stamp != next_emoji_stamp;
+
+        new_config.save_to_file(&self.config_path)?;
+        self.engine = Arc::new(self.engine.with_config(new_config.engine.clone()));
+        if reload_packs {
+            self.dict_packs = AssetLoader::load_dict_packs(
+                &new_config.engine,
+                &self.packs_root,
+                self.engine.lexicon(),
+            );
+        }
+        if reload_emoji {
+            let (mapper, stamp) =
+                AssetLoader::load_emoji_mapper_with_stamp(&new_config.engine, &self.packs_root);
+            self.emoji_mapper = mapper;
+            self.emoji_stamp = stamp;
+            self.context_mgr.set_emoji_mapper(if self.emoji_mapper.is_empty() {
+                None
+            } else {
+                Some(Arc::new(self.emoji_mapper.clone()))
+            });
+        }
+        self.shortcuts.update_settings(&new_config.input.shortcuts);
+        self.config = new_config;
+
+        if self.comp.is_active() {
+            self.refresh_composition();
+        }
+        self.emit(RuntimeEvent::ConfigChanged);
+        self.emit(RuntimeEvent::ModeChanged);
+        self.emit(RuntimeEvent::CandidateChanged);
+        Ok(())
+    }
+
+    pub fn reload_emoji_mapper(&mut self) {
+        let (mapper, stamp) =
+            AssetLoader::load_emoji_mapper_with_stamp(&self.config.engine, &self.packs_root);
+        self.emoji_mapper = mapper;
+        self.emoji_stamp = stamp;
+        self.context_mgr.set_emoji_mapper(if self.emoji_mapper.is_empty() {
+            None
+        } else {
+            Some(Arc::new(self.emoji_mapper.clone()))
+        });
+        if self.comp.is_active() {
+            self.refresh_composition();
+        }
+        self.emit(RuntimeEvent::CandidateChanged);
+    }
+
+    pub fn reload_emoji_mapper_if_changed(&mut self) -> bool {
+        let next_stamp = AssetLoader::emoji_files_stamp(&self.config.engine, &self.packs_root);
+        if next_stamp != self.emoji_stamp {
+            self.reload_emoji_mapper();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn reload_engine(&mut self, mut new_config: RuntimeConfig) -> Result<(), String> {
+        packs::normalize_config_paths_for_packs(
+            &mut new_config.engine,
+            &self.packs_root,
+            &self.app_root,
+        );
+        self.validate_configured_asset_paths(&new_config.engine)?;
+        let assets = Self::load_assets_with_fallback(&new_config.engine, &self.packs_root)?;
+        let profile_path = new_config
+            .engine
+            .user_model
+            .effective_profile_path()
+            .map(|p| AssetLoader::resolve_path(&self.app_root, p));
+        let user_store = UserProfileManager::load(
+            profile_path,
+            new_config.engine.user_model.half_life_hours,
+            assets.engine.lexicon(),
+        );
+        new_config.save_to_file(&self.config_path)?;
+
+        self.engine = assets.engine;
+        self.dict_packs = assets.dict_packs;
+        self.emoji_mapper = assets.emoji_mapper;
+        self.emoji_stamp = assets.emoji_stamp;
+        self.context_mgr.set_emoji_mapper(if self.emoji_mapper.is_empty() {
+            None
+        } else {
+            Some(Arc::new(self.emoji_mapper.clone()))
+        });
+        self.user_store = user_store;
+        self.shortcuts.update_settings(&new_config.input.shortcuts);
+        self.config = new_config;
+
+        if self.comp.is_active() {
+            self.refresh_composition();
+        }
+        self.emit(RuntimeEvent::ConfigChanged);
+        self.emit(RuntimeEvent::ModeChanged);
+        self.emit(RuntimeEvent::CandidateChanged);
+        Ok(())
+    }
+
+    pub fn reset_config_default(&mut self) -> Result<RuntimeConfig, String> {
+        let cfg = RuntimeConfig {
+            engine: packs::empty_unconfigured_config(&self.app_root),
+            input: InputSettings::default(),
+        };
+        self.reload_engine(cfg.clone())?;
+        Ok(cfg)
+    }
+
+    pub fn change_user_data_dir(&mut self, new_dir: &str) -> Result<(), String> {
+        let trimmed = new_dir.trim();
+        if trimmed.is_empty() {
+            return Err("用户数据目录不能为空".to_string());
+        }
+        let target = packs::clean_path(PathBuf::from(trimmed));
+        packs::write_user_data_dir(&target)?;
+        let new_packs = target.join("packs");
+        let new_cfg_path = target.join("config").join("zime_config.json");
+        let _ = std::fs::create_dir_all(&new_packs);
+
+        self.app_root = target;
+        self.packs_root = new_packs;
+        self.config_path = new_cfg_path;
+
+        let next_cfg =
+            Self::read_or_default_config(&self.app_root, &self.packs_root, &self.config_path);
+        self.reload_engine(next_cfg)
+    }
+
+    // ---- Pack Operations ----
+
+    pub fn remote_paths_for_pack_reload(&self, id_opt: Option<&str>) -> Vec<String> {
+        let mut out = Vec::new();
+        for p in &self.config.engine.dict_packs.packs {
+            if let Some(target_id) = id_opt {
+                if p.id != target_id {
+                    continue;
+                }
+            }
+            if let Some(rel) = packs::extract_repo_rel_path(&p.path, &self.packs_root) {
+                out.push(rel);
+            }
+        }
+        out
+    }
+
+    pub fn packs_presets(&self) -> serde_json::Value {
+        packs::load_all_presets(&self.packs_root)
+    }
+
+    pub fn packs_catalog(&self) -> serde_json::Value {
+        packs::load_manifest_catalog(&self.packs_root)
+    }
+
+    pub fn sync_remote_packs(&self) -> Result<(serde_json::Value, serde_json::Value), String> {
+        let catalog = packs::sync_manifest_only(&self.packs_root, true)?;
+        let presets = packs::load_all_presets(&self.packs_root);
+        Ok((presets, catalog))
+    }
+
+    pub fn delete_local_pack_asset(&self, rel_path: &str) -> Result<bool, String> {
+        packs::delete_local_file(&self.packs_root, rel_path)
+    }
+
+    pub fn set_layout_by_name(&mut self, name: &str) -> Result<KeyboardLayout, String> {
+        let Some((layout, key_groups)) = packs::load_layout_pack_with_groups(&self.packs_root, name)
+        else {
+            return Err(format!(
+                "尚未下载键盘布局 '{}'，请先在「扩展包资源中心」从 GitHub 下载",
+                name
+            ));
+        };
+        let mut cfg = self.config.clone();
+        cfg.engine.spatial.layout_name = layout.name.clone();
+        cfg.engine.spatial.custom_layout = Some(layout);
+        cfg.engine.spatial.key_groups = key_groups;
+        self.apply_config(cfg)?;
+        Ok(self.engine.keyboard_layout().clone())
+    }
+
+    pub fn apply_shuangpin_pack(
+        &mut self,
+        id: &str,
+        rel_path: &str,
+        force: bool,
+    ) -> Result<(), String> {
+        let local = packs::ensure_remote_file(&self.packs_root, rel_path, force)?;
+        let txt = std::fs::read_to_string(&local)
+            .map_err(|e| format!("读取双拼方案文件失败: {}", e))?;
+        let scheme: ShuangpinScheme =
+            serde_json::from_str(&txt).map_err(|e| format!("解析双拼方案 JSON 失败: {}", e))?;
+        let mut cfg = self.config.clone();
+        cfg.engine.shuangpin_scheme = if id.trim().is_empty() {
+            scheme.name.clone()
+        } else {
+            id.trim().to_string()
+        };
+        cfg.engine.custom_shuangpin = Some(scheme);
+        self.apply_config(cfg)
+    }
+
+    pub fn apply_number_map_pack(&mut self, rel_path: &str, force: bool) -> Result<(), String> {
+        let local = packs::ensure_remote_file(&self.packs_root, rel_path, force)?;
+        let pack = packs::load_number_map_pack_file(&local)?;
+        let mut cfg = self.config.clone();
+        cfg.engine.number_map = pack.number_map;
+        cfg.engine.allow_literal_digits = pack.allow_literal_digits;
+        self.apply_config(cfg)
+    }
+
+    pub fn apply_symbol_map_pack(&mut self, rel_path: &str, force: bool) -> Result<(), String> {
+        let local = packs::ensure_remote_file(&self.packs_root, rel_path, force)?;
+        let pack = packs::load_symbol_map_pack_file(&local)?;
+        let mut cfg = self.config.clone();
+        cfg.engine.symbol_map = pack.symbol_map;
+        self.apply_config(cfg)
+    }
+
+    pub fn apply_layout_pack(
+        &mut self,
+        id: &str,
+        rel_path: &str,
+        force: bool,
+    ) -> Result<(), String> {
+        let local = packs::ensure_remote_file(&self.packs_root, rel_path, force)?;
+        let txt = std::fs::read_to_string(&local)
+            .map_err(|e| format!("读取键盘布局文件失败: {}", e))?;
+        let layout: KeyboardLayout =
+            serde_json::from_str(&txt).map_err(|e| format!("解析键盘布局 JSON 失败: {}", e))?;
+        let raw_val: serde_json::Value = serde_json::from_str(&txt).unwrap_or_default();
+        let mut key_groups: HashMap<char, Vec<char>> = raw_val
+            .get("key_groups")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        if key_groups.contains_key(&'2') && key_groups.contains_key(&'9') {
+            key_groups.entry('1').or_insert_with(|| vec![';']);
+        }
+        let mut cfg = self.config.clone();
+        cfg.engine.spatial.layout_name = if id.trim().is_empty() {
+            layout.name.clone()
+        } else {
+            id.trim().to_string()
+        };
+        cfg.engine.spatial.custom_layout = Some(layout);
+        cfg.engine.spatial.key_groups = key_groups;
+        self.apply_config(cfg)
+    }
+
+    pub fn clear_shuangpin_pack(&mut self) -> Result<(), String> {
+        let mut cfg = self.config.clone();
+        cfg.engine.shuangpin_scheme.clear();
+        cfg.engine.custom_shuangpin = Some(ShuangpinScheme {
+            name: String::new(),
+            initials: HashMap::new(),
+            finals: HashMap::new(),
+            zero_initial: HashMap::new(),
+        });
+        self.apply_config(cfg)
+    }
+
+    pub fn clear_layout_pack(&mut self) -> Result<(), String> {
+        let mut cfg = self.config.clone();
+        cfg.engine.spatial.layout_name.clear();
+        cfg.engine.spatial.custom_layout = Some(KeyboardLayout {
+            name: String::new(),
+            keys: Vec::new(),
+            unit_x: 1.0,
+            unit_y: 1.0,
+        });
+        cfg.engine.spatial.key_groups.clear();
+        self.apply_config(cfg)
+    }
+
+    pub fn clear_number_map_pack(&mut self) -> Result<(), String> {
+        let mut cfg = self.config.clone();
+        cfg.engine.number_map.clear();
+        self.apply_config(cfg)
+    }
+
+    pub fn clear_symbol_map_pack(&mut self) -> Result<(), String> {
+        let mut cfg = self.config.clone();
+        cfg.engine.symbol_map.clear();
+        self.apply_config(cfg)
+    }
+
+    pub fn toggle_emoji_pack(
+        &mut self,
+        rel_path: &str,
+        enable: bool,
+        force: bool,
+    ) -> Result<(), String> {
+        let local_path = if enable {
+            packs::ensure_remote_file(&self.packs_root, rel_path, force)?
+        } else {
+            packs::join_rel(&self.packs_root, rel_path)
+        };
+        let local_str = local_path.to_string_lossy().to_string();
+        let norm_target = local_str.replace('\\', "/").to_ascii_lowercase();
+        let norm_rel = rel_path
+            .trim_start_matches('/')
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+
+        let mut cfg = self.config.clone();
+        cfg.engine.emoji.dict_paths.retain(|p| {
+            let np = p.replace('\\', "/").to_ascii_lowercase();
+            np != norm_target && !np.ends_with(&format!("/{}", norm_rel)) && np != norm_rel
+        });
+        if enable {
+            cfg.engine.emoji.enabled = true;
+            cfg.engine.emoji.dict_paths.push(local_str);
+        }
+        self.apply_config_inner(cfg, enable)
+    }
+
+    pub fn toggle_base_dict_pack(
+        &mut self,
+        rel_path: &str,
+        kind: &str,
+        enable: bool,
+        force: bool,
+    ) -> Result<(), String> {
+        let local_path = if enable {
+            packs::ensure_remote_file(&self.packs_root, rel_path, force)?
+        } else {
+            packs::join_rel(&self.packs_root, rel_path)
+        };
+        let local_str = local_path.to_string_lossy().to_string();
+        let norm_target = local_str.replace('\\', "/").to_ascii_lowercase();
+        let norm_rel = rel_path
+            .trim_start_matches('/')
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+
+        let mut cfg = self.config.clone();
+        let list = if kind.eq_ignore_ascii_case("en") {
+            &mut cfg.engine.en_dicts
+        } else {
+            &mut cfg.engine.zh_dicts
+        };
+        list.retain(|p| {
+            let np = p.replace('\\', "/").to_ascii_lowercase();
+            np != norm_target && !np.ends_with(&format!("/{}", norm_rel)) && np != norm_rel
+        });
+        if enable {
+            list.push(local_str);
+        }
+        self.reload_engine(cfg)
+    }
+
+    pub fn configure_ngram_pack(
+        &mut self,
+        rel_path: &str,
+        slot: &str,
+        enable: bool,
+        force: bool,
+    ) -> Result<(), String> {
+        let mut cfg = self.config.clone();
+        let val = if enable {
+            let local = packs::ensure_remote_file(&self.packs_root, rel_path, force)?;
+            Some(local.to_string_lossy().to_string())
+        } else {
+            None
+        };
+        match slot {
+            "lm_bin" => cfg.engine.lm_bin = val,
+            "char_lm_bin" => cfg.engine.char_lm_bin = val,
+            "corpus_path" => cfg.engine.corpus_path = val,
+            _ => return Err(format!("未知语言模型槽位: {}", slot)),
+        }
+        self.reload_engine(cfg)
+    }
+
+    pub fn load_dict_pack_with_extends(
+        &mut self,
+        id: &str,
+        path: &str,
+        boost: Option<f64>,
+        include_extends: bool,
+    ) -> Result<Vec<DictPackStats>, String> {
+        let mut mounted = Vec::new();
+        if include_extends {
+            let catalog = packs::load_manifest_catalog(&self.packs_root);
+            let mut dep_paths: Vec<(String, String)> = Vec::new();
+            let mut find_extends = |arr_opt: Option<&Vec<serde_json::Value>>| {
+                if let Some(arr) = arr_opt {
+                    if let Some(entry) = arr.iter().find(|it| {
+                        it.get("id").and_then(|v| v.as_str()) == Some(id)
+                            || it.get("path").and_then(|v| v.as_str()) == Some(path)
+                    }) {
+                        if let Some(exts) = entry.get("extends").and_then(|v| v.as_array()) {
+                            let genres = catalog
+                                .get("dicts")
+                                .and_then(|d| d.get("games"))
+                                .and_then(|g| g.get("genres"))
+                                .and_then(|v| v.as_array());
+                            for ext in exts.iter().filter_map(|v| v.as_str()) {
+                                let target_path =
+                                    format!("dicts/games/{}.dict.yaml", ext.trim_start_matches('/'));
+                                let ext_id = genres
+                                    .and_then(|gs| {
+                                        gs.iter().find(|g| {
+                                            g.get("path").and_then(|v| v.as_str())
+                                                == Some(target_path.as_str())
+                                        })
+                                    })
+                                    .and_then(|g| g.get("id").and_then(|v| v.as_str()))
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| {
+                                        format!("zime_game_{}", ext.replace('/', "_"))
+                                    });
+                                dep_paths.push((ext_id, target_path));
+                            }
+                        }
+                    }
+                }
+            };
+            find_extends(
+                catalog
+                    .get("dicts")
+                    .and_then(|d| d.get("games"))
+                    .and_then(|g| g.get("titles"))
+                    .and_then(|v| v.as_array()),
+            );
+            find_extends(
+                catalog
+                    .get("dicts")
+                    .and_then(|d| d.get("games"))
+                    .and_then(|g| g.get("genres"))
+                    .and_then(|v| v.as_array()),
+            );
+
+            for (dep_id, dep_path) in dep_paths {
+                let already = self
+                    .config
+                    .engine
+                    .dict_packs
+                    .packs
+                    .iter()
+                    .any(|p| p.id == dep_id);
+                if !already {
+                    let st = self.load_dict_pack_file(&dep_id, &dep_path, boost)?;
+                    mounted.push(st);
+                }
+            }
+        }
+        let main_st = self.load_dict_pack_file(id, path, boost)?;
+        mounted.push(main_st);
+        Ok(mounted)
+    }
+
+    pub fn load_dict_pack_file(
+        &mut self,
+        id: &str,
+        path: &str,
+        boost: Option<f64>,
+    ) -> Result<DictPackStats, String> {
+        let local_path = packs::ensure_pack_file_local(&self.packs_root, path, false)?;
+        let content = std::fs::read_to_string(&local_path)
+            .map_err(|e| format!("无法读取词典包 {}: {}", local_path.display(), e))?;
+        let eff_boost = boost.unwrap_or(self.config.engine.dict_packs.default_boost);
+        let max_boost = self.config.engine.dict_packs.max_boost_per_edge;
+        let path_str = local_path.to_string_lossy().to_string();
+        let stats = self.dict_packs.load_pack_from_str(
+            id.to_string(),
+            &content,
+            Some(path_str.clone()),
+            true,
+            eff_boost,
+            self.engine.lexicon(),
+            max_boost,
+        )?;
+        let entry = DictPackEntryConfig {
+            id: stats.id.clone(),
+            path: path_str,
+            enabled: true,
+            boost: eff_boost,
+        };
+        if let Some(ex) = self
+            .config
+            .engine
+            .dict_packs
+            .packs
+            .iter_mut()
+            .find(|p| p.id == entry.id)
+        {
+            *ex = entry;
+        } else {
+            self.config.engine.dict_packs.packs.push(entry);
+        }
+        self.engine = Arc::new(self.engine.with_config(self.config.engine.clone()));
+        self.persist_current_config();
+        if self.comp.is_active() {
+            self.refresh_composition();
+        }
+        self.emit(RuntimeEvent::CandidateChanged);
+        Ok(stats)
+    }
+
+    pub fn remove_dict_pack(&mut self, id: &str) -> bool {
+        let max_boost = self.config.engine.dict_packs.max_boost_per_edge;
+        let ok = self
+            .dict_packs
+            .remove_pack(id, self.engine.lexicon(), max_boost);
+        self.config.engine.dict_packs.packs.retain(|p| p.id != id);
+        if ok {
+            self.engine = Arc::new(self.engine.with_config(self.config.engine.clone()));
+            self.persist_current_config();
+            if self.comp.is_active() {
+                self.refresh_composition();
+            }
+            self.emit(RuntimeEvent::CandidateChanged);
+        }
+        ok
+    }
+
+    pub fn set_dict_pack_enabled(&mut self, id: &str, enabled: bool) -> bool {
+        let max_boost = self.config.engine.dict_packs.max_boost_per_edge;
+        let ok = self
+            .dict_packs
+            .set_pack_enabled(id, enabled, self.engine.lexicon(), max_boost);
+        if ok {
+            if let Some(p) = self
+                .config
+                .engine
+                .dict_packs
+                .packs
+                .iter_mut()
+                .find(|p| p.id == id)
+            {
+                p.enabled = enabled;
+            }
+            self.engine = Arc::new(self.engine.with_config(self.config.engine.clone()));
+            self.persist_current_config();
+            if self.comp.is_active() {
+                self.refresh_composition();
+            }
+            self.emit(RuntimeEvent::CandidateChanged);
+        }
+        ok
+    }
+
+    pub fn set_dict_pack_boost(&mut self, id: &str, boost: f64) -> bool {
+        let max_boost = self.config.engine.dict_packs.max_boost_per_edge;
+        let ok = self
+            .dict_packs
+            .set_pack_boost(id, boost, self.engine.lexicon(), max_boost);
+        if ok {
+            if let Some(p) = self
+                .config
+                .engine
+                .dict_packs
+                .packs
+                .iter_mut()
+                .find(|p| p.id == id)
+            {
+                p.boost = boost.max(0.0);
+            }
+            self.engine = Arc::new(self.engine.with_config(self.config.engine.clone()));
+            self.persist_current_config();
+            if self.comp.is_active() {
+                self.refresh_composition();
+            }
+            self.emit(RuntimeEvent::CandidateChanged);
+        }
+        ok
+    }
+
+    pub fn reload_dict_pack(
+        &mut self,
+        id: &str,
+        refresh_remote: bool,
+    ) -> Result<DictPackStats, String> {
+        let entry = self
+            .config
+            .engine
+            .dict_packs
+            .packs
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
+            .ok_or_else(|| format!("未找到词典包 '{}'", id))?;
+        let local_path = if refresh_remote {
+            packs::ensure_pack_file_local(&self.packs_root, &entry.path, true)?
+        } else {
+            self.resolve_asset_path(&entry.path)
+        };
+        let content = std::fs::read_to_string(&local_path)
+            .map_err(|e| format!("重载词典包 '{}' 失败: {}", id, e))?;
+        let max_boost = self.config.engine.dict_packs.max_boost_per_edge;
+        let stats = self.dict_packs.load_pack_from_str(
+            entry.id,
+            &content,
+            Some(local_path.to_string_lossy().to_string()),
+            entry.enabled,
+            entry.boost,
+            self.engine.lexicon(),
+            max_boost,
+        )?;
+        if self.comp.is_active() {
+            self.refresh_composition();
+        }
+        self.emit(RuntimeEvent::CandidateChanged);
+        Ok(stats)
+    }
+
+    pub fn reload_all_dict_packs(&mut self, refresh_remote: bool) -> Result<usize, String> {
+        let entries = self.config.engine.dict_packs.packs.clone();
+        if refresh_remote {
+            for entry in &entries {
+                if packs::extract_repo_rel_path(&entry.path, &self.packs_root).is_some() {
+                    let _ = packs::ensure_pack_file_local(&self.packs_root, &entry.path, true)?;
+                }
+            }
+        }
+        let mut reloaded = 0usize;
+        for entry in &entries {
+            let local_path = self.resolve_asset_path(&entry.path);
+            if local_path.exists() {
+                let content = std::fs::read_to_string(&local_path)
+                    .map_err(|e| format!("重载词典包 '{}' 失败: {}", entry.id, e))?;
+                self.dict_packs.stage_pack_from_str(
+                    entry.id.clone(),
+                    &content,
+                    Some(local_path.to_string_lossy().to_string()),
+                    entry.enabled,
+                    entry.boost,
+                )?;
+                reloaded += 1;
+            }
+        }
+        self.dict_packs.rebuild_index(
+            self.engine.lexicon(),
+            self.config.engine.dict_packs.max_boost_per_edge,
+        );
+        if self.comp.is_active() {
+            self.refresh_composition();
+        }
+        self.emit(RuntimeEvent::CandidateChanged);
+        Ok(reloaded)
+    }
+
+    // ---- User Profile & Dictionary API ----
+
+    pub fn add_user_zh_word(&mut self, word: &str, pinyin: &str) -> Result<(), String> {
+        self.user_store
+            .add_zh_word(word, pinyin, self.engine.lexicon())?;
+        let _ = self.user_store.save_if_persistent();
+        Ok(())
+    }
+
+    pub fn add_user_en_word(&mut self, word: &str) -> Result<(), String> {
+        self.user_store.add_en_word(word, self.engine.lexicon());
+        let _ = self.user_store.save_if_persistent();
+        Ok(())
+    }
+
+    pub fn reset_user_profile(&mut self) -> Result<(), String> {
+        self.user_store.reset(self.engine.lexicon());
+        Ok(())
+    }
+
+    pub fn switch_user_profile(
+        &mut self,
+        raw_path: &str,
+        save_previous: bool,
+    ) -> Result<Option<String>, String> {
+        let trimmed = raw_path.trim();
+        let hl = self.config.engine.user_model.half_life_hours;
+        let res = if trimmed.is_empty() {
+            self.user_store
+                .use_in_memory(hl, save_previous, self.engine.lexicon())?;
+            self.config.engine.user_model.profile_path.clear();
+            None
+        } else {
+            let pb = PathBuf::from(trimmed);
+            let target = if pb.is_absolute() {
+                pb
+            } else if trimmed.contains('/') || trimmed.contains('\\') {
+                self.app_root.join(pb)
+            } else {
+                let fname = if trimmed.ends_with(".json") {
+                    trimmed.to_string()
+                } else {
+                    format!("{}.json", trimmed)
+                };
+                self.app_root.join("data").join(fname)
+            };
+            let resolved =
+                self.user_store
+                    .switch_profile(target, hl, save_previous, self.engine.lexicon())?;
+            let clean_str = packs::clean_path(resolved).to_string_lossy().to_string();
+            self.config.engine.user_model.profile_path = clean_str.clone();
+            Some(clean_str)
+        };
+        self.engine = Arc::new(self.engine.with_config(self.config.engine.clone()));
+        self.persist_current_config();
+        if self.comp.is_active() {
+            self.refresh_composition();
+        }
+        self.emit(RuntimeEvent::ConfigChanged);
+        self.emit(RuntimeEvent::CandidateChanged);
+        Ok(res)
+    }
+
+    fn list_user_profile_files(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let data_dir = self.app_root.join("data");
+        if let Ok(rd) = std::fs::read_dir(&data_dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("json"))
+                        .unwrap_or(false)
+                {
+                    let s = packs::clean_path(p).to_string_lossy().to_string();
+                    if seen.insert(s.to_ascii_lowercase()) {
+                        out.push(s);
+                    }
+                }
+            }
+        }
+        if let Some(cur) = self.user_store.path() {
+            let s = packs::clean_path(cur.to_path_buf())
+                .to_string_lossy()
+                .to_string();
+            if seen.insert(s.to_ascii_lowercase()) {
+                out.push(s);
+            }
+        }
+        out.sort();
+        out
+    }
+
+    pub fn list_user_words(&self) -> serde_json::Value {
+        let p = self.user_store.profile();
+        serde_json::json!({
+            "mode": if self.user_store.is_in_memory() { "in_memory" } else { "file" },
+            "is_in_memory": self.user_store.is_in_memory(),
+            "profile_path": self.user_store.path().map(|pb| pb.to_string_lossy().to_string()),
+            "available_profiles": self.list_user_profile_files(),
+            "zh_words": p.zh_words,
+            "en_words": p.en_words,
+            "half_life_hours": p.half_life_hours,
+        })
+    }
+
+    /// Sandbox decode for Settings live preview (applies active S2T conversion for realistic preview).
+    pub fn sandbox_decode_with_context(
+        &self,
+        input: &str,
+        top_k: usize,
+        context: Option<ContextHint>,
+    ) -> Result<Vec<Candidate>, String> {
+        if input.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let ctx_snap = self.context_mgr.snapshot();
+        let res = Self::make_decode_resources(
+            &self.user_store,
+            &ctx_snap,
+            &self.dict_packs,
+            &self.emoji_mapper,
+        );
+        let mut sess = CompositionSession::new(top_k.clamp(1, 20));
+        if let Some(ctx) = context {
+            sess.set_context(ctx);
+        }
+        sess.start_mixed(input, &self.engine, &res)?;
+        let mut list = sess.current_page_candidates().to_vec();
+        if self.config.input.script_mode == ScriptMode::Traditional {
+            for c in &mut list {
+                c.text = to_traditional(&c.text).into_owned();
+                if let Some(d) = &mut c.display_text {
+                    *d = to_traditional(d).into_owned();
+                }
+            }
+        }
+        Ok(list)
+    }
+
+    pub fn engine_stats(&self) -> serde_json::Value {
+        let (zh_words, en_words, jp_entries) = self.engine.lexicon_stats();
+        let (lm_uni, lm_bi, lm_tri) = self.engine.lm_stats();
+        let char_lm = self.engine.char_lm_stats();
+        let prof = self.user_store.profile();
+        let ctx_snap = self.context_mgr.snapshot();
+        let (ctx_chars, ctx_hot, ctx_zh, ctx_en, ctx_num, ctx_bi) = ctx_snap.stats();
+        let pack_stats = self.dict_packs.list_stats();
+        let (pack_zh, pack_en, pack_mixed, pack_jp) = self.dict_packs.index().stats();
+        let cfg = &self.config.engine;
+        let active_sp = cfg.active_shuangpin();
+
+        serde_json::json!({
+            "ready": self.is_ready_for_input(),
+            "loading": self.loading,
+            "setup_status": {
+                "zh_dicts": zh_words > 0,
+                "en_dicts": en_words > 0,
+                "word_lm": lm_tri > 0 || lm_bi > 0 || lm_uni > 0,
+                "char_lm": char_lm.is_some(),
+                "shuangpin": !active_sp.initials.is_empty(),
+                "number_map": !cfg.number_map.is_empty(),
+                "symbol_map": !cfg.symbol_map.is_empty(),
+                "layout": !self.engine.keyboard_layout().keys.is_empty(),
+            },
+            "lexicon": {
+                "zh_words": zh_words,
+                "jianpin_entries": jp_entries,
+                "en_words": en_words,
+            },
+            "word_lm": {
+                "unigrams": lm_uni,
+                "bigrams": lm_bi,
+                "trigrams": lm_tri,
+            },
+            "char_lm": char_lm.map(|(u, b, t)| serde_json::json!({
+                "unigrams": u,
+                "bigrams": b,
+                "trigrams": t,
+            })),
+            "user_profile": {
+                "mode": if self.user_store.is_in_memory() { "in_memory" } else { "file" },
+                "is_in_memory": self.user_store.is_in_memory(),
+                "profile_path": self.user_store.path().map(|p| p.to_string_lossy().to_string()),
+                "available_profiles": self.list_user_profile_files(),
+                "zh_words": prof.zh_words.len(),
+                "en_words": prof.en_words.len(),
+                "unigrams": prof.unigrams.len(),
+                "bigrams": prof.bigrams.len(),
+                "trigrams": prof.trigrams.len(),
+                "code_prefs": prof.code_prefs.len(),
+                "half_life_hours": prof.half_life_hours,
+            },
+            "context": {
+                "left_context": self.rolling_left,
+                "right_context": self.active_right_context,
+                "source_chars": ctx_chars,
+                "hotword_count": ctx_hot,
+                "zh_terms": ctx_zh,
+                "en_terms": ctx_en,
+                "num_terms": ctx_num,
+                "char_bigrams": ctx_bi,
+                "hotwords_preview": self.context_mgr.hotwords_snapshot(),
+            },
+            "dict_packs": {
+                "enabled": cfg.dict_packs.enabled,
+                "max_boost_per_edge": cfg.dict_packs.max_boost_per_edge,
+                "default_boost": cfg.dict_packs.default_boost,
+                "packs": pack_stats,
+                "index": {
+                    "zh": pack_zh,
+                    "en": pack_en,
+                    "mixed": pack_mixed,
+                    "jianpin": pack_jp,
+                }
+            },
+            "input": self.config.input,
+            "install_dir": packs::current_install_dir().to_string_lossy(),
+            "user_data_dir": self.app_root.to_string_lossy(),
+            "packs_root": self.packs_root.to_string_lossy(),
+            "packs_repo_url": packs::repo_url(),
+            "config_path": self.config_path.to_string_lossy(),
+            "passthrough": self.passthrough,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zime_core::{Lexicon, TrigramLM};
+
+    fn make_test_runtime() -> ZimeRuntime {
+        let zh = "\
+英\tying\t90000
+中\tzhong\t90000
+繁\tfan\t90000
+简\tjian\t90000
+简体\tjian ti\t90000
+繁体\tfan ti\t90000
+中文\tzhong wen\t90000
+英国\tying guo\t90000
+你好\tni hao\t90000
+你\tni\t80000
+好\thao\t80000
+";
+        let lex = Lexicon::load_from_str(zh, "hello\t5000\n");
+        let mut cfg = RuntimeConfig::default();
+        cfg.engine.channels.shuangpin.enabled = false;
+        cfg.engine.channels.quanpin.enabled = true;
+        cfg.engine.channels.jianpin.enabled = true;
+        let engine = ZimeEngine::new(cfg.engine.clone(), lex, TrigramLM::new(), None);
+        let tmp = std::env::temp_dir().join(format!("zime_rt_test_{}", std::process::id()));
+        ZimeRuntime::from_in_memory(tmp, cfg, engine)
+    }
+
+    #[test]
+    fn test_punctuation_mode_and_ctrl_shortcut() {
+        let mut rt = make_test_runtime();
+        // Default: Chinese punctuation mode; `,` outputs `，`
+        assert_eq!(rt.config().input.punctuation_mode, PunctuationMode::Chinese);
+        assert!(rt.should_eat_key(KeyCode::Comma, ",", Modifiers::default()));
+        let out = rt.process_key(KeyCode::Comma, ",", Modifiers::default());
+        assert_eq!(out.commit.as_deref(), Some("，"));
+
+        // Configure lone `ctrl` shortcut to toggle punctuation mode
+        let mut cfg = rt.config().clone();
+        cfg.input.shortcuts.toggle_punctuation_mode = "ctrl".to_string();
+        rt.config = cfg;
+        rt.shortcuts.update_settings(&rt.config.input.shortcuts);
+
+        // Tap Ctrl -> toggles to English punctuation mode
+        let _ = rt.test_key(
+            KeyCode::LCtrl,
+            "",
+            Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            true,
+        );
+        let toggled = rt.test_key(KeyCode::LCtrl, "", Modifiers::default(), false);
+        assert!(toggled.mode_changed);
+        assert_eq!(rt.config().input.punctuation_mode, PunctuationMode::English);
+
+        // In English punctuation mode, idle `,` is NOT eaten (passes through as ASCII `,`)
+        assert!(!rt.should_eat_key(KeyCode::Comma, ",", Modifiers::default()));
+        assert!(!rt.should_eat_key(KeyCode::Semicolon, ";", Modifiers::default()));
+
+        // While composing `nihao`, pressing `,` commits `你好,` (English comma!)
+        for ch in "nihao".chars() {
+            rt.process_key(KeyCode::Char(ch), &ch.to_string(), Modifiers::default());
+        }
+        let out2 = rt.process_key(KeyCode::Comma, ",", Modifiers::default());
+        assert_eq!(out2.commit.as_deref(), Some("你好,"));
+    }
+
+    #[test]
+    fn test_inline_setting_candidates_and_traditional_mode() {
+        let mut rt = make_test_runtime();
+
+        // 1. Type `ying` -> `英` followed immediately by `⚙ 切换为英文符号`
+        for ch in "ying".chars() {
+            rt.process_key(KeyCode::Char(ch), &ch.to_string(), Modifiers::default());
+        }
+        let vs = rt.view_state();
+        let ying_pos = vs.candidates.iter().position(|c| c.text == "英").unwrap();
+        assert_eq!(
+            vs.candidates[ying_pos + 1].action,
+            Some(CandidateAction::SetPunctuationEnglish)
+        );
+        // Selecting it switches mode without committing text
+        let out = rt.select_page_slot(ying_pos + 1);
+        assert!(out.commit.is_none());
+        assert_eq!(rt.config().input.punctuation_mode, PunctuationMode::English);
+
+        // 2. Now type `zhong` -> `中` followed by `⚙ 切换为中文符号`
+        for ch in "zhong".chars() {
+            rt.process_key(KeyCode::Char(ch), &ch.to_string(), Modifiers::default());
+        }
+        let vs2 = rt.view_state();
+        let zhong_pos = vs2.candidates.iter().position(|c| c.text == "中").unwrap();
+        assert_eq!(
+            vs2.candidates[zhong_pos + 1].action,
+            Some(CandidateAction::SetPunctuationChinese)
+        );
+        rt.select_page_slot(zhong_pos + 1);
+        assert_eq!(rt.config().input.punctuation_mode, PunctuationMode::Chinese);
+
+        // 3. Typing `yingguo` (`英国`) must NOT trigger inline setting candidate on prefix `英`
+        for ch in "yingguo".chars() {
+            rt.process_key(KeyCode::Char(ch), &ch.to_string(), Modifiers::default());
+        }
+        let vs_yg = rt.view_state();
+        assert!(vs_yg.candidates.iter().all(|c| c.action.is_none()));
+        rt.clear_composition();
+
+        // 4. Type `fan` -> `繁` followed by `⚙ 切换为繁体输出`, select it -> Traditional mode
+        for ch in "fan".chars() {
+            rt.process_key(KeyCode::Char(ch), &ch.to_string(), Modifiers::default());
+        }
+        let vs_fan = rt.view_state();
+        let fan_pos = vs_fan.candidates.iter().position(|c| c.text == "繁").unwrap();
+        assert_eq!(
+            vs_fan.candidates[fan_pos + 1].action,
+            Some(CandidateAction::SetScriptTraditional)
+        );
+        rt.select_page_slot(fan_pos + 1);
+        assert_eq!(rt.config().input.script_mode, ScriptMode::Traditional);
+
+        // 5. Typing `jianti` now outputs `簡體` in Traditional mode!
+        for ch in "jianti".chars() {
+            rt.process_key(KeyCode::Char(ch), &ch.to_string(), Modifiers::default());
+        }
+        let vs_jt = rt.view_state();
+        assert_eq!(vs_jt.candidates[0].text, "簡體");
+        let out_jt = rt.select_page_slot(0);
+        assert_eq!(out_jt.commit.as_deref(), Some("簡體"));
+
+        // 6. Typing `jian` in Traditional mode shows `簡` followed by `⚙ 切换为简体输出`!
+        for ch in "jian".chars() {
+            rt.process_key(KeyCode::Char(ch), &ch.to_string(), Modifiers::default());
+        }
+        let vs_jian = rt.view_state();
+        let jian_pos = vs_jian.candidates.iter().position(|c| c.text == "簡").unwrap();
+        assert_eq!(
+            vs_jian.candidates[jian_pos + 1].action,
+            Some(CandidateAction::SetScriptSimplified)
+        );
+        rt.select_page_slot(jian_pos + 1);
+        assert_eq!(rt.config().input.script_mode, ScriptMode::Simplified);
+    }
+
+    #[test]
+    fn test_process_key_never_hijacks_non_eaten_keys_into_composition() {
+        let mut rt = make_test_runtime();
+
+        // Direct `process_key` calls when idle (simulating TSF hosts that invoke OnKeyDown
+        // directly without gating on OnTestKeyDown) must NEVER hijack control/whitespace/
+        // digit/uppercase/unmapped-symbol keys into composition!
+        let idle_passthrough_cases = [
+            (KeyCode::Backspace, "\x08", Modifiers::default()),
+            (KeyCode::Enter, "\r", Modifiers::default()),
+            (KeyCode::Space, " ", Modifiers::default()),
+            (KeyCode::Tab, "\t", Modifiers::default()),
+            (KeyCode::Escape, "\x1b", Modifiers::default()),
+            (KeyCode::Digit(5), "5", Modifiers::default()),
+            (
+                KeyCode::Char('a'),
+                "A",
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            ),
+            // CapsLock uppercase without Shift
+            (KeyCode::Char('a'), "A", Modifiers::default()),
+            // Unmapped symbols in Chinese punctuation mode
+            (KeyCode::Minus, "-", Modifiers::default()),
+            (KeyCode::Equal, "=", Modifiers::default()),
+            (KeyCode::Slash, "/", Modifiers::default()),
+            (
+                KeyCode::Digit(2),
+                "@",
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                KeyCode::Digit(3),
+                "#",
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        for (k, ch, mods) in idle_passthrough_cases {
+            let out = rt.process_key(k, ch, mods);
+            assert!(
+                !out.eaten && out.commit.is_none() && out.preedit.is_none() && !rt.is_composing(),
+                "Chinese punct idle key ({:?}, {:?}) must NOT be hijacked, got {:?}",
+                k,
+                ch,
+                out
+            );
+        }
+
+        // Switch to English punctuation mode: EVERY symbol must pass through when idle!
+        rt.set_punctuation_mode(PunctuationMode::English);
+        let english_punct_cases = [
+            (KeyCode::Comma, ","),
+            (KeyCode::Period, "."),
+            (KeyCode::Semicolon, ";"),
+            (KeyCode::Slash, "?"),
+            (KeyCode::Digit(1), "!"),
+            (KeyCode::Semicolon, ":"),
+            (KeyCode::SingleQuote, "'"),
+            (KeyCode::SingleQuote, "\""),
+            (KeyCode::LeftBracket, "["),
+            (KeyCode::RightBracket, "]"),
+            (KeyCode::Backslash, "\\"),
+            (KeyCode::Grave, "`"),
+            (KeyCode::Minus, "-"),
+            (KeyCode::Equal, "="),
+            (KeyCode::Digit(9), "("),
+            (KeyCode::Digit(0), ")"),
+            (KeyCode::Comma, "<"),
+            (KeyCode::Period, ">"),
+        ];
+        for (k, ch) in english_punct_cases {
+            let out = rt.process_key(k, ch, Modifiers::default());
+            assert!(
+                !out.eaten && out.commit.is_none() && out.preedit.is_none() && !rt.is_composing(),
+                "English punct idle key ({:?}, {:?}) must NOT be hijacked, got {:?}",
+                k,
+                ch,
+                out
+            );
+        }
+
+        // While loading, idle non-letter keys must also never be eaten
+        rt.loading = true;
+        for (k, ch) in [
+            (KeyCode::Backspace, "\x08"),
+            (KeyCode::Enter, "\r"),
+            (KeyCode::Comma, ","),
+            (KeyCode::Space, " "),
+        ] {
+            let out = rt.process_key(k, ch, Modifiers::default());
+            assert!(
+                !out.eaten && !rt.is_composing(),
+                "Loading idle key ({:?}, {:?}) must NOT be hijacked, got {:?}",
+                k,
+                ch,
+                out
+            );
+        }
+    }
+
+    #[test]
+    fn test_arrow_key_updates_preedit_syllable_separators() {
+        let zh = "先\txian\t500000\n西\txi\t500000\n安\tan\t500000\n西安\txi an\t400000\n";
+        let lex = zime_core::Lexicon::from_dict_strs(&[(zh, false)], &[], 3000);
+        let mut cfg = RuntimeConfig::default();
+        cfg.engine.channels.shuangpin.enabled = false;
+        cfg.engine.channels.quanpin.enabled = true;
+        let engine = ZimeEngine::new(cfg.engine.clone(), lex, zime_core::TrigramLM::new(), None);
+        let mut rt = ZimeRuntime::from_in_memory(PathBuf::from("."), cfg, engine);
+
+        for ch in "xian".chars() {
+            rt.process_key(KeyCode::Char(ch), &ch.to_string(), Modifiers::default());
+        }
+        let vs0 = rt.view_state();
+        let idx_xian = vs0.candidates.iter().position(|c| c.text == "先").unwrap();
+        let idx_xi_an = vs0.candidates.iter().position(|c| c.text == "西安").unwrap();
+        assert_ne!(idx_xian, idx_xi_an);
+
+        let mut seen_preedits = Vec::new();
+        seen_preedits.push((vs0.candidates[vs0.selected_in_page].text.clone(), vs0.preedit.clone()));
+        for _ in 0..vs0.candidates.len().saturating_sub(1) {
+            let out = rt.process_key(KeyCode::Down, "", Modifiers::default());
+            let vs = rt.view_state();
+            assert_eq!(out.preedit.as_deref(), Some(vs.preedit.as_str()));
+            seen_preedits.push((vs.candidates[vs.selected_in_page].text.clone(), vs.preedit.clone()));
+        }
+        let pre_xian = seen_preedits.iter().find(|(t, _)| t == "先").map(|(_, p)| p.as_str());
+        let pre_xi_an = seen_preedits.iter().find(|(t, _)| t == "西安").map(|(_, p)| p.as_str());
+        assert_eq!(pre_xian, Some("xian"));
+        assert_eq!(pre_xi_an, Some("xi'an"));
+    }
+
+    #[test]
+    fn test_numpad_decimal_always_english_toggle() {
+        let mut rt = make_test_runtime();
+        assert!(!rt.config().input.numpad_decimal_always_english);
+        assert_eq!(rt.config().input.punctuation_mode, PunctuationMode::Chinese);
+
+        // Default OFF: numpad `.` follows Chinese punctuation mode -> outputs `。`
+        assert!(rt.should_eat_key(KeyCode::NumpadDecimal, ".", Modifiers::default()));
+        let out_zh = rt.process_key(KeyCode::NumpadDecimal, ".", Modifiers::default());
+        assert!(out_zh.eaten);
+        assert_eq!(out_zh.commit.as_deref(), Some("。"));
+
+        // Default OFF + English punctuation mode -> passes through literal `.`
+        rt.set_punctuation_mode(PunctuationMode::English);
+        assert!(!rt.should_eat_key(KeyCode::NumpadDecimal, ".", Modifiers::default()));
+
+        // Toggle ON while in Chinese punctuation mode:
+        rt.set_punctuation_mode(PunctuationMode::Chinese);
+        rt.config.input.numpad_decimal_always_english = true;
+
+        // 1) Idle numpad `.` is NOT eaten (passes literal `.` straight through)
+        assert!(!rt.should_eat_key(KeyCode::NumpadDecimal, ".", Modifiers::default()));
+        let out_idle_numpad = rt.process_key(KeyCode::NumpadDecimal, ".", Modifiers::default());
+        assert!(!out_idle_numpad.eaten);
+        assert!(out_idle_numpad.commit.is_none());
+
+        // 2) Main keyboard `.` STILL follows Chinese punctuation mode -> `。`
+        assert!(rt.should_eat_key(KeyCode::Period, ".", Modifiers::default()));
+        let out_main_dot = rt.process_key(KeyCode::Period, ".", Modifiers::default());
+        assert!(out_main_dot.eaten);
+        assert_eq!(out_main_dot.commit.as_deref(), Some("。"));
+
+        // 3) Composing + numpad `.` commits active candidate + appends ASCII `.` (not `。`)
+        rt.process_key(KeyCode::Char('y'), "y", Modifiers::default());
+        rt.process_key(KeyCode::Char('k'), "k", Modifiers::default());
+        assert!(rt.is_composing());
+        assert!(rt.should_eat_key(KeyCode::NumpadDecimal, ".", Modifiers::default()));
+        let out_comp_numpad = rt.process_key(KeyCode::NumpadDecimal, ".", Modifiers::default());
+        assert!(out_comp_numpad.eaten);
+        assert!(!rt.is_composing());
+        let committed = out_comp_numpad.commit.expect("expected committed text + '.'");
+        assert!(
+            committed.ends_with('.'),
+            "Numpad decimal while composing must append ASCII '.', got {:?}",
+            committed
+        );
+    }
+
+    #[test]
+    fn test_emoji_pack_in_place_update_reloads_mapper() {
+        let mut rt = make_test_runtime();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zime_emoji_reload_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let emoji_dir = tmp_dir.join("mappings").join("emoji");
+        std::fs::create_dir_all(&emoji_dir).unwrap();
+        let emoji_file = emoji_dir.join("emoji_zh.txt");
+        let cfg_file = tmp_dir.join("zime_config.json");
+
+        rt.app_root = tmp_dir.clone();
+        rt.packs_root = tmp_dir.clone();
+        rt.config_path = cfg_file;
+        rt.config.engine.zh_dicts.clear();
+        rt.config.engine.en_dicts.clear();
+        rt.config.engine.lm_bin = None;
+        rt.config.engine.char_lm_bin = None;
+        rt.config.engine.corpus_path = None;
+
+        // 1) Initial version only has `蛋`
+        std::fs::write(&emoji_file, "蛋\t🥚\n").unwrap();
+        rt.toggle_emoji_pack("mappings/emoji/emoji_zh.txt", true, false)
+            .unwrap();
+        assert_eq!(rt.emoji_mapper.get("蛋"), Some(&["🥚".to_string()][..]));
+        assert_eq!(rt.emoji_mapper.get("耳朵"), None);
+
+        // 2) In-place file update adds `耳朵` while configured path stays identical
+        std::fs::write(&emoji_file, "蛋\t🥚\n耳朵\t👂\n").unwrap();
+        rt.toggle_emoji_pack("mappings/emoji/emoji_zh.txt", true, false)
+            .unwrap();
+        assert_eq!(rt.emoji_mapper.get("耳朵"), Some(&["👂".to_string()][..]));
+
+        // 3) Another in-place update detected automatically via reload_emoji_mapper_if_changed()
+        std::fs::write(&emoji_file, "蛋\t🥚\n耳朵\t👂\n眼睛\t👀\n").unwrap();
+        assert!(rt.reload_emoji_mapper_if_changed());
+        assert_eq!(rt.emoji_mapper.get("眼睛"), Some(&["👀".to_string()][..]));
+        assert!(!rt.reload_emoji_mapper_if_changed());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}

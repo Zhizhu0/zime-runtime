@@ -1,0 +1,19 @@
+# Local agent instructions & working notes (keep local only, do not push)
+AGENTS.md
+GEMINI.md
+PROGRESS.md
+
+# Rust build artifacts
+/target/
+/target_*/
+
+# Local runtime state, downloaded packs, logs & generated configs
+/data/
+/logs/
+/packs/
+config/zime_config.json
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.tmp
