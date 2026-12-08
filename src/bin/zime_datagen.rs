@@ -4,7 +4,7 @@
 //! then runs `zime_core::phase3::generate_training_sample` across multiple CPU threads (lock-free
 //! via `Arc<ZimeEngine>`) to emit `<PAGE>/<L>/<R>/<K>/<C>/<O>` JSONL training/distillation samples.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -13,13 +13,31 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use zime_runtime::zime_core::{
-    generate_training_sample, DatagenConfig, DecodeResources, EngineConfig, InputMode, NoiseConfig,
-    SplitMix64, TrainingSample, ZimeTokenizer,
+    generate_sample_with_keys, generate_training_sample, DatagenConfig, DecodeResources,
+    EngineConfig, InputMode, NoiseConfig, SplitMix64, TrainingSample, ZimeTokenizer,
 };
 use zime_runtime::{load_engine_config_file, AssetLoader};
 
 #[derive(Debug, Deserialize)]
 struct InputRecord {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    sub_category: Option<String>,
+    #[serde(default)]
+    literal_target: Option<String>,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(default)]
+    mode: Option<InputMode>,
+    #[serde(default)]
+    keys: Option<String>,
+    #[serde(default)]
+    clean_keys: Option<String>,
+    #[serde(default)]
+    has_noise: Option<bool>,
     #[serde(default)]
     page: String,
     #[serde(default)]
@@ -27,6 +45,22 @@ struct InputRecord {
     #[serde(default)]
     right: String,
     target: String,
+}
+
+#[derive(Debug, Serialize)]
+struct OutputRecord {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    category: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sub_category: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    literal_target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notes: Option<String>,
+    #[serde(flatten)]
+    sample: TrainingSample,
 }
 
 struct CliArgs {
@@ -247,6 +281,15 @@ fn extract_plain_text_records(
                 let target_trimmed = target.trim();
                 if target_trimmed.chars().count() >= 2 {
                     out.push(InputRecord {
+                        id: None,
+                        category: None,
+                        sub_category: None,
+                        literal_target: None,
+                        notes: None,
+                        mode: None,
+                        keys: None,
+                        clean_keys: None,
+                        has_noise: None,
                         page: paragraph.to_string(),
                         left: chars[left_start..start].iter().collect(),
                         right: chars[i..right_end].iter().collect(),
@@ -269,6 +312,15 @@ fn extract_plain_text_records(
                         let target_trimmed = target.trim();
                         if target_trimmed.chars().count() >= 2 {
                             out.push(InputRecord {
+                                id: None,
+                                category: None,
+                                sub_category: None,
+                                literal_target: None,
+                                notes: None,
+                                mode: None,
+                                keys: None,
+                                clean_keys: None,
+                                has_noise: None,
                                 page: paragraph.to_string(),
                                 left: chars[left_start..win_start].iter().collect(),
                                 right: chars[win_end..right_end].iter().collect(),
@@ -471,19 +523,48 @@ fn run() -> Result<(), String> {
                         seed ^ ((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
                             ^ (tid as u64),
                     );
-                    let sample: TrainingSample = match generate_training_sample(
-                        engine,
-                        &res,
-                        tok_ref,
-                        &rec.page,
-                        &rec.left,
-                        &rec.right,
-                        &rec.target,
-                        dcfg_ref,
-                        &mut rng,
-                    ) {
-                        Some(s) => s,
-                        None => continue,
+                    let sample: TrainingSample = if let Some(ref explicit_keys) = rec.keys {
+                        let rec_mode = rec.mode.unwrap_or(dcfg_ref.mode);
+                        let rec_noise = rec.has_noise.unwrap_or_else(|| {
+                            rec.clean_keys
+                                .as_deref()
+                                .map(|ck| ck != explicit_keys.as_str())
+                                .unwrap_or(false)
+                        });
+                        generate_sample_with_keys(
+                            engine,
+                            &res,
+                            tok_ref,
+                            &rec.page,
+                            &rec.left,
+                            &rec.right,
+                            explicit_keys,
+                            rec.clean_keys.as_deref(),
+                            &rec.target,
+                            rec_mode,
+                            rec_noise,
+                            Vec::new(),
+                            dcfg_ref,
+                        )
+                    } else {
+                        let mut per_rec_cfg = dcfg_ref.clone();
+                        if let Some(m) = rec.mode {
+                            per_rec_cfg.mode = m;
+                        }
+                        match generate_training_sample(
+                            engine,
+                            &res,
+                            tok_ref,
+                            &rec.page,
+                            &rec.left,
+                            &rec.right,
+                            &rec.target,
+                            &per_rec_cfg,
+                            &mut rng,
+                        ) {
+                            Some(s) => s,
+                            None => continue,
+                        }
                     };
 
                     local.generated += 1;
@@ -516,7 +597,15 @@ fn run() -> Result<(), String> {
                     if only_hard && !sample.is_hard_example {
                         continue;
                     }
-                    if let Ok(line) = serde_json::to_string(&sample) {
+                    let out_rec = OutputRecord {
+                        id: rec.id.clone(),
+                        category: rec.category.clone(),
+                        sub_category: rec.sub_category.clone(),
+                        literal_target: rec.literal_target.clone(),
+                        notes: rec.notes.clone(),
+                        sample,
+                    };
+                    if let Ok(line) = serde_json::to_string(&out_rec) {
                         local_lines.push(line);
                         local.written += 1;
                     }
