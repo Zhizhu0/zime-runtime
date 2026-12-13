@@ -427,6 +427,42 @@ input[type="range"] { accent-color: var(--accent); cursor: pointer; }
       <div class="card">
         <div class="card-head">
           <div>
+            <div class="card-title">端侧神经语言模型（Phase 3 · 13 MB 纯 Rust 零卡顿引擎）</div>
+            <div class="card-desc">内置 AVX2+FMA 量化神经语言模型（<code>.znlm</code>），无需外部进程，后台异步运行晶格 Beam Search 并在拼音行右侧以独立 <strong><code>Tab ✦</code> 建议条</strong>呈现（<strong>按键 0 阻塞、永不抢占 1 号空格、按 Tab 一键上屏</strong>）</div>
+          </div>
+          <span id="phase3AiBadge" class="ch-tag" style="font-size:12px">未启用</span>
+        </div>
+        <div class="ch-card" style="margin-bottom:12px">
+          <div class="ch-head" style="margin-bottom:4px">
+            <span class="ch-tag"><span class="ch-pill" style="background:#6366f1"></span>启用端侧神经语言模型同步重排</span>
+            <label class="switch">
+              <input type="checkbox" id="chkPhase3Enabled" onchange="savePhase3Ai()" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div id="phase3AiStatusText" style="font-size:12px;color:var(--muted);line-height:1.6">
+            留空路径时将自动探测本地 <code>zime_nlm_14m_int8.znlm</code> 模型
+          </div>
+        </div>
+        <div style="margin-bottom:10px">
+          <div style="font-size:12px;color:var(--muted);margin-bottom:4px"><code>.znlm</code> 模型路径（留空自动探测）</div>
+          <input type="text" id="inpPhase3Model" placeholder="例如 C:\aigc\zime\models\zime_nlm_14m_int8.znlm" style="width:100%;font-family:monospace;font-size:12px" />
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+          <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;cursor:pointer">
+            <input type="checkbox" id="chkPhase3CollectHard" onchange="savePhase3Ai()" />
+            本地脱敏难例收集（翻页选词时写入 <code>data/hard_examples.jsonl</code>，默认关闭）
+          </label>
+          <div style="display:flex;gap:8px">
+            <button class="btn btn-sm" onclick="refreshPhase3Ai()">刷新状态</button>
+            <button class="btn btn-sm btn-primary" onclick="savePhase3Ai()">保存并应用 AI 设置</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
             <div class="card-title">模式切换快捷键</div>
             <div class="card-desc">支持<strong>单按修饰键</strong>（如 <code>ctrl</code>、<code>lctrl</code>、<code>rctrl</code>、<code>shift</code>、<code>alt</code>）或<strong>组合键</strong>（如 <code>ctrl+.</code>、<code>ctrl+shift+f</code>）；留空表示不启用快捷键</div>
           </div>
@@ -1656,6 +1692,68 @@ function renderInputHabits() {
   if (elIn) elIn.value = sc.toggle_input_mode || '';
   if (elPu) elPu.value = sc.toggle_punctuation_mode || '';
   if (elSc) elSc.value = sc.toggle_script_mode || '';
+  refreshPhase3Ai();
+}
+
+async function refreshPhase3Ai() {
+  try {
+    const r = await fetch('/api/ai');
+    const d = await r.json();
+    if (!d.ok) return;
+    const ai = d.ai || {};
+    const st = d.status || {};
+    const chkEn = document.getElementById('chkPhase3Enabled');
+    const inpM = document.getElementById('inpPhase3Model');
+    const chkH = document.getElementById('chkPhase3CollectHard');
+    const badge = document.getElementById('phase3AiBadge');
+    const info = document.getElementById('phase3AiStatusText');
+    if (chkEn) chkEn.checked = !!ai.enabled;
+    if (inpM && document.activeElement !== inpM) inpM.value = ai.model_path || '';
+    if (chkH) chkH.checked = !!ai.collect_hard_examples;
+    if (badge) {
+      if (!ai.enabled) { badge.textContent = '未启用'; }
+      else if (st.ready) {
+        const sz = st.model_size_mb ? `${st.model_size_mb} MB` : '就绪';
+        badge.textContent = `已加载 · ${st.last_latency_ms ? st.last_latency_ms + 'ms' : sz}`;
+      }
+      else if (st.last_error) { badge.textContent = '异常'; }
+      else { badge.textContent = '加载模型中…'; }
+    }
+    if (info) {
+      const mShow = st.resolved_model || '(未探测到 .znlm 模型)';
+      const errPart = st.last_error ? ` ｜ <span style="color:#ef4444">${st.last_error}</span>` : '';
+      const szPart = st.model_size_mb ? ` (${st.model_size_mb} MB)` : '';
+      info.innerHTML = `模型：<code>${mShow}</code>${szPart} ｜ 重排次数 ${st.requests_ok || 0}${errPart}`;
+    }
+  } catch (_) {}
+}
+
+async function savePhase3Ai() {
+  const payload = {
+    enabled: !!(document.getElementById('chkPhase3Enabled') || {}).checked,
+    model_path: ((document.getElementById('inpPhase3Model') || {}).value || '').trim(),
+    server_bin_path: '',
+    endpoint_url: '',
+    threads: 1,
+    debounce_ms: 0,
+    collect_hard_examples: !!(document.getElementById('chkPhase3CollectHard') || {}).checked,
+  };
+  try {
+    const r = await fetch('/api/ai', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const d = await r.json();
+    if (d.ok) {
+      toast(payload.enabled ? '已启用纯 Rust 端侧神经语言模型' : '已关闭端侧神经语言模型', 'ok');
+      setTimeout(refreshPhase3Ai, 200);
+    } else {
+      toast('保存失败: ' + (d.error || '未知错误'), 'err');
+    }
+  } catch (e) {
+    toast('请求失败: ' + e, 'err');
+  }
 }
 
 async function setInputModeInstant(field, val) {

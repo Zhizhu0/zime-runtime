@@ -251,6 +251,35 @@ fn load_input_records(path: &Path, max_samples: Option<usize>) -> Result<Vec<Inp
     Ok(records)
 }
 
+fn is_sentence_delim(c: char) -> bool {
+    matches!(c, '。' | '！' | '？' | '；' | '.' | '!' | '?' | ';' | '\n')
+}
+
+/// Build `<PAGE>` background context by removing the sentence containing `[span_start..span_end)`
+/// so `<PAGE>` never leaks the target phrase being typed verbatim.
+fn build_unleaked_page(chars: &[char], span_start: usize, span_end: usize) -> String {
+    let n = chars.len();
+    let mut s_start = span_start;
+    while s_start > 0 && !is_sentence_delim(chars[s_start - 1]) {
+        s_start -= 1;
+    }
+    let mut s_end = span_end;
+    while s_end < n && !is_sentence_delim(chars[s_end]) {
+        s_end += 1;
+    }
+    if s_end < n && is_sentence_delim(chars[s_end]) {
+        s_end += 1;
+    }
+    let before: String = chars[..s_start].iter().collect();
+    let after: String = chars[s_end..].iter().collect();
+    match (before.trim().is_empty(), after.trim().is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => before.trim().to_string(),
+        (true, false) => after.trim().to_string(),
+        (false, false) => format!("{} {}", before.trim(), after.trim()),
+    }
+}
+
 fn is_clause_delim(c: char) -> bool {
     matches!(
         c,
@@ -290,7 +319,7 @@ fn extract_plain_text_records(
                         keys: None,
                         clean_keys: None,
                         has_noise: None,
-                        page: paragraph.to_string(),
+                        page: build_unleaked_page(&chars, start, i),
                         left: chars[left_start..start].iter().collect(),
                         right: chars[i..right_end].iter().collect(),
                         target: target_trimmed.to_string(),
@@ -321,7 +350,7 @@ fn extract_plain_text_records(
                                 keys: None,
                                 clean_keys: None,
                                 has_noise: None,
-                                page: paragraph.to_string(),
+                                page: build_unleaked_page(&chars, win_start, win_end),
                                 left: chars[left_start..win_start].iter().collect(),
                                 right: chars[win_end..right_end].iter().collect(),
                                 target: target_trimmed.to_string(),
@@ -509,6 +538,7 @@ fn run() -> Result<(), String> {
                     context: None,
                     dict_packs: Some(dict_packs_idx),
                     emoji: Some(emoji_mapper),
+                    neural: None,
                     now_ts: 0,
                 };
 
@@ -700,5 +730,27 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("[zime_datagen] ERROR: {}", e);
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_text_page_never_leaks_target_sentence() {
+        let para = "第一句是背景信息。第二句包含增量编译缓存跑通，用来测试。第三句继续补充背景。";
+        let mut out = Vec::new();
+        extract_plain_text_records(para, &mut out, None);
+        assert!(!out.is_empty());
+        for r in &out {
+            assert!(!r.page.contains(&r.target), "page leaked target: {}", r.page);
+        }
+        let rec = out
+            .iter()
+            .find(|r| r.target == "用来测试")
+            .expect("expected target span from second sentence");
+        assert!(rec.page.contains("第一句是背景信息。"));
+        assert!(rec.page.contains("第三句继续补充背景。"));
     }
 }

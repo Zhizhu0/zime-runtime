@@ -97,6 +97,7 @@ impl ZimeEngine {
             } else {
                 Some(&self.emoji)
             },
+            neural: None,
             now_ts,
         }
     }
@@ -3845,6 +3846,7 @@ fn test_context_aware_and_user_composed_symbol_emoji_phrases() {
         context: Some(&ctx_idx),
         dict_packs: None,
         emoji: Some(&emoji),
+        neural: None,
         now_ts: 1_700_000_000,
     };
     let cands_sp = engine.core.decode("dzuh", 5, &res_ctx);
@@ -3877,6 +3879,7 @@ fn test_context_aware_and_user_composed_symbol_emoji_phrases() {
         context: None,
         dict_packs: None,
         emoji: Some(&emoji),
+        neural: None,
         now_ts: 1_700_000_020,
     };
     let persisted_dzuh = engine.core.decode("dzuh", 5, &res_no_ctx);
@@ -3914,6 +3917,7 @@ fn test_context_aware_and_user_composed_symbol_emoji_phrases() {
         context: None,
         dict_packs: None,
         emoji: Some(&emoji),
+        neural: None,
         now_ts: 0,
     };
     let next_qp = qp_core.decode("bigdan", 5, &res_big);
@@ -3970,6 +3974,7 @@ fn test_context_aware_and_user_composed_symbol_emoji_phrases() {
         context: None,
         dict_packs: None,
         emoji: Some(&emoji),
+        neural: None,
         now_ts: 1_700_000_060,
     };
     let next_niupi = qp_core.decode("niupi", 5, &res_beer);

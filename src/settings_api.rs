@@ -140,12 +140,55 @@ fn handle_http(
                     "stats": mgr.engine_stats(),
                     "presets": mgr.packs_presets(),
                     "catalog": mgr.packs_catalog(),
+                    "ai_status": mgr.ai_status(),
                     "ui_hash": settings_ui_hash(),
                 })
             } else {
                 serde_json::json!({ "error": "engine lock failed" })
             };
             write_json(&mut stream, "200 OK", &json);
+        }
+        ("GET", "/api/ai") => {
+            let json = if let Ok(mgr) = engine.lock() {
+                serde_json::json!({
+                    "ok": true,
+                    "ai": mgr.ai_settings(),
+                    "status": mgr.ai_status(),
+                })
+            } else {
+                serde_json::json!({ "ok": false, "error": "engine lock failed" })
+            };
+            write_json(&mut stream, "200 OK", &json);
+        }
+        ("POST", "/api/ai") => {
+            match serde_json::from_str::<crate::config::Phase3AiSettings>(&body_str) {
+                Ok(ai_cfg) => {
+                    let res = engine
+                        .lock()
+                        .map_err(|_| "lock error".to_string())
+                        .and_then(|mut mgr| {
+                            mgr.set_ai_settings(ai_cfg)?;
+                            Ok((mgr.ai_settings(), mgr.ai_status()))
+                        });
+                    match res {
+                        Ok((saved, status)) => write_json(
+                            &mut stream,
+                            "200 OK",
+                            &serde_json::json!({ "ok": true, "ai": saved, "status": status }),
+                        ),
+                        Err(e) => write_json(
+                            &mut stream,
+                            "400 Bad Request",
+                            &serde_json::json!({ "ok": false, "error": e }),
+                        ),
+                    }
+                }
+                Err(e) => write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &serde_json::json!({ "ok": false, "error": format!("AI 配置解析失败: {}", e) }),
+                ),
+            }
         }
         ("GET", "/api/input_state") => {
             let json = input_state_snapshot(&engine);

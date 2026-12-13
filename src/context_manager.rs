@@ -38,6 +38,90 @@ struct IncrementalState {
 
 const MAX_SEEN_KEYS: usize = 16_384;
 const MAX_HOTWORDS_RETAINED: usize = 360;
+const MAX_PAGE_EXCERPT_CHARS: usize = 180;
+
+fn is_page_chrome_noise(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "restore"
+            | "minimize"
+            | "maximize"
+            | "close"
+            | "system"
+            | "back"
+            | "forward"
+            | "reload"
+            | "refresh"
+            | "new tab"
+            | "search"
+            | "settings"
+            | "menu"
+            | "more"
+            | "extensions"
+            | "downloads"
+            | "bookmarks"
+            | "history"
+            | "chrome legacy window"
+            | "address and search bar"
+            | "minimize ribbon"
+    ) {
+        return true;
+    }
+    if matches!(
+        s,
+        "最小化"
+            | "最大化"
+            | "还原"
+            | "关闭"
+            | "后退"
+            | "前进"
+            | "刷新"
+            | "重新加载"
+            | "新标签页"
+            | "地址和搜索栏"
+            | "同时转发到我的动态"
+            | "转发到我的动态"
+            | "按热度排序"
+            | "按时间排序"
+            | "展开更多回复"
+            | "查看更多回复"
+            | "刚刚"
+    ) {
+        return true;
+    }
+    // Filter relative timestamps like "8小时前", "12分钟前", "3天前", "2026-12-13"
+    if (s.ends_with("小时前") || s.ends_with("分钟前") || s.ends_with("秒前") || s.ends_with("天前"))
+        && s.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+    {
+        return true;
+    }
+    false
+}
+
+fn append_excerpt(buf: &mut String, text: &str) {
+    let trimmed = text.trim();
+    if trimmed.chars().count() < 4 || is_page_chrome_noise(trimmed) {
+        return;
+    }
+    // Skip pure ASCII single-word UI labels when they are very short (e.g. "File", "Edit", "View")
+    if trimmed.is_ascii() && !trimmed.contains(' ') && trimmed.len() <= 10 {
+        return;
+    }
+    if !buf.is_empty() {
+        buf.push(' ');
+    }
+    buf.push_str(trimmed);
+    // Keep a sliding tail window of the latest visible body text (e.g. recent chat/document
+    // messages at the bottom of the viewport) rather than freezing on top-of-tree chrome.
+    let total_chars = buf.chars().count();
+    if total_chars > MAX_PAGE_EXCERPT_CHARS {
+        let drop_chars = total_chars - MAX_PAGE_EXCERPT_CHARS;
+        if let Some((byte_idx, _)) = buf.char_indices().nth(drop_chars) {
+            buf.drain(..byte_idx);
+        }
+    }
+}
 
 /// Thread-safe incremental page context manager.
 ///
@@ -51,6 +135,7 @@ pub struct ContextManager {
     state: Mutex<IncrementalState>,
     published: RwLock<Arc<ContextIndex>>,
     emoji: RwLock<Option<Arc<EmojiMapper>>>,
+    page_excerpt: RwLock<String>,
 }
 
 impl Default for ContextManager {
@@ -65,7 +150,16 @@ impl ContextManager {
             state: Mutex::new(IncrementalState::default()),
             published: RwLock::new(Arc::new(ContextIndex::default())),
             emoji: RwLock::new(None),
+            page_excerpt: RwLock::new(String::new()),
         }
+    }
+
+    /// Lock-free snapshot of the recent non-chrome page text excerpt for Phase 3 AI `<PAGE>`.
+    pub fn page_excerpt_snapshot(&self) -> String {
+        self.page_excerpt
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     /// Update the shared read-only `EmojiMapper` used for reverse-indexing emoji/symbol phrases
@@ -106,6 +200,9 @@ impl ContextManager {
         if let Ok(mut pub_idx) = self.published.write() {
             *pub_idx = Arc::new(ContextIndex::default());
         }
+        if let Ok(mut ex) = self.page_excerpt.write() {
+            ex.clear();
+        }
     }
 
     /// Replace the entire page context from raw text + hotwords (e.g. manual sandbox/settings test
@@ -139,6 +236,10 @@ impl ContextManager {
         if let Ok(mut pub_idx) = self.published.write() {
             *pub_idx = Arc::new(built);
         }
+        if let Ok(mut ex) = self.page_excerpt.write() {
+            ex.clear();
+            append_excerpt(&mut ex, page_text);
+        }
     }
 
     /// Incrementally ingest page elements for `scope_key`:
@@ -169,6 +270,9 @@ impl ContextManager {
             st.seen_keys.clear();
             st.hotwords.clear();
             st.working_index = ContextIndex::new_for_lexicon(engine.lexicon());
+            if let Ok(mut ex) = self.page_excerpt.write() {
+                ex.clear();
+            }
         }
 
         // Compute deterministic fingerprint for each incoming element
@@ -213,6 +317,11 @@ impl ContextManager {
             new_text.push_str(trimmed);
             if !el.is_chrome && trimmed.chars().count() <= 48 {
                 new_hotwords.push(trimmed.to_string());
+            }
+            if !el.is_chrome {
+                if let Ok(mut ex) = self.page_excerpt.write() {
+                    append_excerpt(&mut ex, trimmed);
+                }
             }
             report.ingested_elements += 1;
         }

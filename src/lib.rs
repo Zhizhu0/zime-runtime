@@ -6,6 +6,7 @@ pub mod loader;
 pub mod logger;
 pub mod mmap;
 pub mod packs;
+pub mod phase3_ai;
 pub mod runtime;
 pub mod settings_api;
 pub mod settings_html;
@@ -13,11 +14,12 @@ pub mod shortcuts;
 pub mod user_store;
 
 pub use config::{
-    load_engine_config_file, save_engine_config_file, InputSettings, PunctuationMode,
-    RuntimeConfig, ScriptMode, ShortcutSettings,
+    load_engine_config_file, save_engine_config_file, InputSettings, Phase3AiSettings,
+    PunctuationMode, RuntimeConfig, ScriptMode, ShortcutSettings,
 };
 pub use context_manager::{ContextManager, IncrementalIngestReport, PageElement};
 pub use loader::{AssetLoader, LoadedAssets};
+pub use phase3_ai::{NlmAsyncResult, Phase3AiStatus, Phase3NlmEngine};
 pub use runtime::{
     CandidateAction, CandidateViewState, KeyOutcome, PreloadedRuntime, RuntimeEvent, RuntimeTouch,
     SharedRuntime, UiCandidate, UiSegment, ZimeRuntime, PAGE_SIZE,

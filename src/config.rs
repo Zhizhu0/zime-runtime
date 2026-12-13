@@ -100,6 +100,56 @@ impl Default for InputSettings {
     }
 }
 
+fn default_ai_threads() -> u32 {
+    6
+}
+
+fn default_ai_debounce_ms() -> u64 {
+    45
+}
+
+/// Phase 3 local on-device AI candidate suggestion & correction settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Phase3AiSettings {
+    /// Enable local Phase 3 async AI candidate suggestion / correction.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Path to local quantized GGUF model (auto-discovered if empty).
+    #[serde(default)]
+    pub model_path: String,
+    /// Path to local `llama-server` binary (auto-discovered if empty).
+    #[serde(default)]
+    pub server_bin_path: String,
+    /// Optional external `llama-server` HTTP base URL (e.g. `http://127.0.0.1:18493`).
+    /// When empty, `zime-runtime` manages a local `llama-server` sidecar automatically.
+    #[serde(default)]
+    pub endpoint_url: String,
+    /// CPU threads for local `llama-server` inference. Default: `6`.
+    #[serde(default = "default_ai_threads")]
+    pub threads: u32,
+    /// Debounce window (ms) before dispatching an async AI request on typing. Default: `45`.
+    #[serde(default = "default_ai_debounce_ms")]
+    pub debounce_ms: u64,
+    /// Opt-in local anonymized hard-example logger (`data/hard_examples.jsonl`). Default: `false`.
+    #[serde(default)]
+    pub collect_hard_examples: bool,
+}
+
+impl Default for Phase3AiSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model_path: String::new(),
+            server_bin_path: String::new(),
+            endpoint_url: String::new(),
+            threads: default_ai_threads(),
+            debounce_ms: default_ai_debounce_ms(),
+            collect_hard_examples: false,
+        }
+    }
+}
+
 /// Complete persisted runtime configuration stored in `zime_config.json`.
 ///
 /// Uses `#[serde(flatten)]` over `zime_core::EngineConfig` for 100% backward compatibility with
@@ -111,6 +161,8 @@ pub struct RuntimeConfig {
     pub engine: EngineConfig,
     #[serde(default)]
     pub input: InputSettings,
+    #[serde(default)]
+    pub ai: Phase3AiSettings,
 }
 
 impl Default for RuntimeConfig {
@@ -118,6 +170,7 @@ impl Default for RuntimeConfig {
         Self {
             engine: EngineConfig::default(),
             input: InputSettings::default(),
+            ai: Phase3AiSettings::default(),
         }
     }
 }
@@ -127,6 +180,7 @@ impl RuntimeConfig {
         Self {
             engine: EngineConfig::empty(),
             input: InputSettings::default(),
+            ai: Phase3AiSettings::default(),
         }
     }
 

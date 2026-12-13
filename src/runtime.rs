@@ -1,9 +1,12 @@
-use crate::config::{InputSettings, PunctuationMode, RuntimeConfig, ScriptMode};
+use crate::config::{InputSettings, Phase3AiSettings, PunctuationMode, RuntimeConfig, ScriptMode};
 use crate::context_manager::ContextManager;
 use crate::events::{self, BusEvent};
 use crate::loader::{AssetLoader, EmojiFilesStamp, LoadedAssets};
 use crate::logger::log_line;
 use crate::packs;
+use crate::phase3_ai::{
+    append_hard_example_jsonl, NlmAsyncJob, NlmAsyncResult, Phase3AiStatus, Phase3NlmEngine,
+};
 use crate::shortcuts::{KeyCode, ModifierKey, Modifiers, ShortcutAction, ShortcutTracker};
 use crate::user_store::UserProfileManager;
 use serde::{Deserialize, Serialize};
@@ -81,6 +84,8 @@ pub struct CandidateViewState {
     pub passthrough: bool,
     pub mode_badge: String,
     pub caret: [i32; 4],
+    /// Non-blocking Phase 3 Neural LM suggestion shown as a dedicated `Tab ✦` pill on the preedit row.
+    pub ai_suggestion: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -127,6 +132,17 @@ struct QueuedKey {
     mods: Modifiers,
 }
 
+#[derive(Debug, Clone)]
+struct HardExampleSnapshot {
+    page: String,
+    left: String,
+    right: String,
+    keys: String,
+    compressed_candidates: String,
+    top1: String,
+    ai_suggestion: String,
+}
+
 /// Preloaded runtime bundle built off the main thread for instant cold-start boot.
 pub struct PreloadedRuntime {
     pub config: RuntimeConfig,
@@ -171,6 +187,10 @@ pub struct ZimeRuntime {
     last_key_time: Instant,
     event_notifier: Option<Arc<dyn Fn(RuntimeEvent) + Send + Sync>>,
     context_trigger: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    nlm_engine: Arc<Phase3NlmEngine>,
+    ai_generation_id: u64,
+    ai_suggestion: Option<(u64, Candidate)>,
+    pending_hard_snapshot: Option<HardExampleSnapshot>,
 }
 
 impl ZimeRuntime {
@@ -263,6 +283,7 @@ impl ZimeRuntime {
         RuntimeConfig {
             engine: packs::empty_unconfigured_config(app_root),
             input: InputSettings::default(),
+            ai: Phase3AiSettings::default(),
         }
     }
 
@@ -318,6 +339,11 @@ impl ZimeRuntime {
         if !pre.assets.emoji_mapper.is_empty() {
             context_mgr.set_emoji_mapper(Some(Arc::new(pre.assets.emoji_mapper.clone())));
         }
+        let nlm_engine = Phase3NlmEngine::new(
+            app_root.clone(),
+            packs_root.clone(),
+            pre.config.ai.clone(),
+        );
         Self {
             app_root,
             packs_root,
@@ -347,6 +373,10 @@ impl ZimeRuntime {
             last_key_time: Instant::now() - Duration::from_secs(60),
             event_notifier: None,
             context_trigger: None,
+            nlm_engine,
+            ai_generation_id: 0,
+            ai_suggestion: None,
+            pending_hard_snapshot: None,
         }
     }
 
@@ -368,6 +398,7 @@ impl ZimeRuntime {
         });
         self.user_store = pre.user_store;
         self.shortcuts.update_settings(&self.config.input.shortcuts);
+        self.nlm_engine.reconfigure(self.config.ai.clone());
         self.loading = false;
         self.loading_raw.clear();
 
@@ -526,7 +557,16 @@ impl ZimeRuntime {
             context: Some(ctx_snap),
             dict_packs: Some(dict_packs.index()),
             emoji: Some(emoji_mapper),
+            neural: None,
             now_ts: user_store.effective_now_ts(),
+        }
+    }
+
+    fn effective_left_for_nlm(&self) -> String {
+        if self.comp.committed_text().is_empty() {
+            self.rolling_left.clone()
+        } else {
+            format!("{}{}", self.rolling_left, self.comp.committed_text())
         }
     }
 
@@ -557,7 +597,121 @@ impl ZimeRuntime {
             &self.emoji_mapper,
         );
         self.comp.refresh(&self.engine, &res);
+        self.on_composition_mutated();
+    }
+
+    fn on_composition_mutated(&mut self) {
+        self.ai_generation_id = self.ai_generation_id.wrapping_add(1);
+        self.ai_suggestion = None;
         self.rebuild_display_entries();
+        self.dispatch_nlm_async();
+    }
+
+    /// Bind the Phase 3 non-blocking background NLM callback to `SharedRuntime` via a weak handle.
+    pub fn bind_ai_callback(shared: &SharedRuntime) {
+        let weak = Arc::downgrade(shared);
+        if let Ok(rt) = shared.lock() {
+            rt.nlm_engine.set_callback(Arc::new(move |res: NlmAsyncResult| {
+                if let Some(strong) = weak.upgrade() {
+                    if let Ok(mut guard) = strong.lock() {
+                        guard.apply_nlm_async_result(res);
+                    }
+                }
+            }));
+        }
+    }
+
+    fn dispatch_nlm_async(&self) {
+        if !self.config.ai.enabled || !self.nlm_engine.is_ready() || !self.comp.is_active() {
+            return;
+        }
+        let tokens = self.comp.remaining_tokens();
+        if tokens.len() < 4 {
+            self.nlm_engine.cancel_pending();
+            return;
+        }
+        let coarse_top1 = self
+            .comp
+            .all_candidates()
+            .first()
+            .map(|c| c.text.clone())
+            .unwrap_or_default();
+        self.nlm_engine.submit_async(NlmAsyncJob {
+            gen_id: self.ai_generation_id,
+            raw_keys: self.comp.remaining_raw(),
+            tokens: tokens.to_vec(),
+            engine: Arc::clone(&self.engine),
+            ctx_snap: self.context_mgr.snapshot(),
+            user_view: self.user_store.view_arc(),
+            page: self.context_mgr.page_excerpt_snapshot(),
+            left: self.effective_left_for_nlm(),
+            right: self.active_right_context.clone(),
+            coarse_top1,
+            now_ts: self.user_store.effective_now_ts(),
+        });
+    }
+
+    fn apply_nlm_async_result(&mut self, res: NlmAsyncResult) {
+        if !self.config.ai.enabled
+            || !self.comp.is_active()
+            || res.gen_id != self.ai_generation_id
+            || self.comp.remaining_raw() != res.raw_keys
+        {
+            return;
+        }
+        if self.comp.all_candidates().first().map(|c| c.text.as_str())
+            == Some(res.candidate.text.as_str())
+        {
+            return;
+        }
+        self.ai_suggestion = Some((res.gen_id, res.candidate));
+        self.emit(RuntimeEvent::CandidateChanged);
+    }
+
+    /// Commit the active `Tab ✦` AI suggestion if present, otherwise commit candidate #1 (same as Space).
+    pub fn commit_ai_or_top1(&mut self) -> KeyOutcome {
+        if let Some((gid, cand)) = self.ai_suggestion.clone() {
+            if gid == self.ai_generation_id && !cand.text.is_empty() {
+                let mut segs = self.comp.committed_segments().to_vec();
+                segs.extend(cand.segments.iter().cloned());
+                let final_text = format!("{}{}", self.comp.committed_text(), cand.text);
+                let left_opt = if self.rolling_left.is_empty() {
+                    None
+                } else {
+                    Some(self.rolling_left.as_str())
+                };
+                self.user_store.record_commit_segments_with_emoji(
+                    &self.engine,
+                    &segs,
+                    left_opt,
+                    !self.comp.committed_segments().is_empty(),
+                    Some(&self.emoji_mapper),
+                );
+                self.user_store.autosave_if_due();
+                let out_text = self.convert_output_script(&final_text);
+                self.append_rolling_left(&final_text);
+                self.clear_composition();
+                return self.commit_outcome(out_text);
+            }
+        }
+        self.select_global_entry(0)
+    }
+
+    pub fn ai_settings(&self) -> Phase3AiSettings {
+        self.config.ai.clone()
+    }
+
+    pub fn ai_status(&self) -> Phase3AiStatus {
+        self.nlm_engine.status_snapshot()
+    }
+
+    pub fn set_ai_settings(&mut self, ai: Phase3AiSettings) -> Result<(), String> {
+        self.config.ai = ai.clone();
+        self.nlm_engine.reconfigure(ai);
+        self.config.save_to_file(&self.config_path)?;
+        events::publish(BusEvent::ConfigChanged);
+        self.emit(RuntimeEvent::ConfigChanged);
+        Ok(())
     }
 
     fn rebuild_display_entries(&mut self) {
@@ -572,6 +726,7 @@ impl ZimeRuntime {
         let allow_inline = self.config.input.inline_setting_candidates
             && self.comp.committed_text().is_empty();
         let rem_len = self.comp.remaining_len();
+
         let mut inserted_punct_en = false;
         let mut inserted_punct_zh = false;
         let mut inserted_trad = false;
@@ -702,6 +857,7 @@ impl ZimeRuntime {
                 passthrough: self.passthrough,
                 mode_badge: self.active_mode_badge(),
                 caret: self.caret,
+                ai_suggestion: None,
             };
         }
 
@@ -720,7 +876,8 @@ impl ZimeRuntime {
             let global_idx = self.page * PAGE_SIZE + self.selected_in_page;
             match self.display_entries.get(global_idx) {
                 Some(DisplayEntry::Normal(idx)) => *idx,
-                Some(DisplayEntry::Command(_)) => self.display_entries[..global_idx]
+                Some(DisplayEntry::Command(_)) => self
+                    .display_entries[..global_idx]
                     .iter()
                     .rev()
                     .find_map(|e| match e {
@@ -779,6 +936,14 @@ impl ZimeRuntime {
             })
             .collect();
 
+        let ai_suggestion = self.ai_suggestion.as_ref().and_then(|(gid, cand)| {
+            if *gid == self.ai_generation_id && !cand.text.is_empty() {
+                Some(self.convert_output_script(cand.display_str()))
+            } else {
+                None
+            }
+        });
+
         CandidateViewState {
             visible: true,
             preedit,
@@ -792,6 +957,7 @@ impl ZimeRuntime {
             passthrough: self.passthrough,
             mode_badge: self.active_mode_badge(),
             caret: self.caret,
+            ai_suggestion,
         }
     }
 
@@ -927,6 +1093,10 @@ impl ZimeRuntime {
         let was_active = self.comp.is_active() || !self.loading_raw.is_empty();
         self.comp.clear();
         self.display_entries.clear();
+        self.ai_generation_id = self.ai_generation_id.wrapping_add(1);
+        self.ai_suggestion = None;
+        self.pending_hard_snapshot = None;
+        self.nlm_engine.cancel_pending();
         self.page = 0;
         self.selected_in_page = 0;
         self.loading_raw.clear();
@@ -1493,11 +1663,11 @@ impl ZimeRuntime {
                     let prev_remaining = self.comp.remaining_raw();
                     let ctx_snap = self.context_mgr.snapshot();
                     let res = Self::make_decode_resources(
-            &self.user_store,
-            &ctx_snap,
-            &self.dict_packs,
-            &self.emoji_mapper,
-        );
+                        &self.user_store,
+                        &ctx_snap,
+                        &self.dict_packs,
+                        &self.emoji_mapper,
+                    );
                     self.comp.backspace(&self.engine, &res);
                     let new_committed = self.comp.committed_text();
                     if new_committed != prev_committed || !self.comp.is_active() {
@@ -1515,7 +1685,7 @@ impl ZimeRuntime {
                     }
                     self.page = 0;
                     self.selected_in_page = 0;
-                    self.rebuild_display_entries();
+                    self.on_composition_mutated();
                     self.emit(RuntimeEvent::CandidateChanged);
                     return self.preedit_outcome();
                 }
@@ -1540,11 +1710,14 @@ impl ZimeRuntime {
                     self.comp.toggle_single_char_only(&self.engine, &res);
                     self.page = 0;
                     self.selected_in_page = 0;
-                    self.rebuild_display_entries();
+                    self.on_composition_mutated();
                     self.emit(RuntimeEvent::CandidateChanged);
                     return self.preedit_outcome();
                 }
-                KeyCode::Down | KeyCode::Right | KeyCode::Tab => {
+                KeyCode::Tab => {
+                    return self.commit_ai_or_top1();
+                }
+                KeyCode::Down | KeyCode::Right => {
                     self.move_selection(1);
                     return self.preedit_outcome();
                 }
@@ -1716,7 +1889,7 @@ impl ZimeRuntime {
         }
         self.page = 0;
         self.selected_in_page = 0;
-        self.rebuild_display_entries();
+        self.on_composition_mutated();
         self.emit(RuntimeEvent::CandidateChanged);
     }
 
@@ -1793,6 +1966,35 @@ impl ZimeRuntime {
                 }
             }
             DisplayEntry::Normal(core_idx) => {
+                if self.config.ai.collect_hard_examples && self.pending_hard_snapshot.is_none() {
+                    let all = self.comp.all_candidates();
+                    let top1 = all.first().map(|c| c.text.clone()).unwrap_or_default();
+                    let is_partial_cand = all
+                        .get(core_idx)
+                        .map(|c| c.consumed_len < self.comp.remaining_len())
+                        .unwrap_or(false);
+                    let ai_sug = self
+                        .ai_suggestion
+                        .as_ref()
+                        .filter(|(gid, _)| *gid == self.ai_generation_id)
+                        .map(|(_, c)| c.text.clone())
+                        .unwrap_or_default();
+                    let ai_differs_from_top1 = !ai_sug.is_empty() && ai_sug != top1;
+                    if core_idx > 0 || is_partial_cand || ai_differs_from_top1 {
+                        let cand_strs: Vec<String> =
+                            all.iter().take(50).map(|c| c.text.clone()).collect();
+                        let compressed = zime_core::compress_candidates(&cand_strs, 50);
+                        self.pending_hard_snapshot = Some(HardExampleSnapshot {
+                            page: self.context_mgr.page_excerpt_snapshot(),
+                            left: self.rolling_left.clone(),
+                            right: self.active_right_context.clone(),
+                            keys: self.comp.remaining_raw(),
+                            compressed_candidates: compressed,
+                            top1,
+                            ai_suggestion: ai_sug,
+                        });
+                    }
+                }
                 let ctx_snap = self.context_mgr.snapshot();
                 let res = Self::make_decode_resources(
             &self.user_store,
@@ -1829,6 +2031,25 @@ impl ZimeRuntime {
                             Some(&self.emoji_mapper),
                         );
                         self.user_store.autosave_if_due();
+                        if let Some(snap) = self.pending_hard_snapshot.take() {
+                            let ai_rejected =
+                                !snap.ai_suggestion.is_empty() && snap.ai_suggestion != final_text;
+                            if core_idx > 0 || from_partial_selection || ai_rejected {
+                                append_hard_example_jsonl(
+                                    &self.app_root,
+                                    &snap.page,
+                                    &snap.left,
+                                    &snap.right,
+                                    &snap.keys,
+                                    &snap.compressed_candidates,
+                                    &snap.top1,
+                                    &snap.ai_suggestion,
+                                    &final_text,
+                                    core_idx,
+                                    from_partial_selection,
+                                );
+                            }
+                        }
                         self.display_entries.clear();
                         self.page = 0;
                         self.selected_in_page = 0;
@@ -1856,7 +2077,7 @@ impl ZimeRuntime {
                         );
                         self.page = 0;
                         self.selected_in_page = 0;
-                        self.rebuild_display_entries();
+                        self.on_composition_mutated();
                         self.emit(RuntimeEvent::CandidateChanged);
                         self.preedit_outcome()
                     }
@@ -2213,6 +2434,7 @@ impl ZimeRuntime {
         let cfg = RuntimeConfig {
             engine: packs::empty_unconfigured_config(&self.app_root),
             input: InputSettings::default(),
+            ai: Phase3AiSettings::default(),
         };
         self.reload_engine(cfg.clone())?;
         Ok(cfg)
@@ -2870,17 +3092,32 @@ impl ZimeRuntime {
             return Ok(Vec::new());
         }
         let ctx_snap = self.context_mgr.snapshot();
-        let res = Self::make_decode_resources(
-            &self.user_store,
-            &ctx_snap,
-            &self.dict_packs,
-            &self.emoji_mapper,
-        );
+        let page = context
+            .as_ref()
+            .map(|c| c.page_text.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| self.context_mgr.page_excerpt_snapshot());
+        let left_ctx = context
+            .as_ref()
+            .map(|c| c.left_context.clone())
+            .unwrap_or_default();
+        let min_ok = self.config.ai.enabled && input.chars().count() >= 4;
         let mut sess = CompositionSession::new(top_k.clamp(1, 20));
         if let Some(ctx) = context {
             sess.set_context(ctx);
         }
-        sess.start_mixed(input, &self.engine, &res)?;
+        self.nlm_engine
+            .with_neural_ctx(&page, &left_ctx, min_ok, |neural| {
+                let mut res = Self::make_decode_resources(
+                    &self.user_store,
+                    &ctx_snap,
+                    &self.dict_packs,
+                    &self.emoji_mapper,
+                );
+                res.neural = neural;
+                sess.start_mixed(input, &self.engine, &res)
+            })?;
         let mut list = sess.current_page_candidates().to_vec();
         if self.config.input.script_mode == ScriptMode::Traditional {
             for c in &mut list {
