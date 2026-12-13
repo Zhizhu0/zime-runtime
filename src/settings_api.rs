@@ -190,6 +190,90 @@ fn handle_http(
                 ),
             }
         }
+        ("POST", "/api/ai/download") => {
+            let parsed: serde_json::Value = serde_json::from_str(&body_str).unwrap_or_default();
+            let force = parsed.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            let auto_enable = parsed
+                .get("enable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            // Release engine lock BEFORE network I/O so typing never blocks.
+            let packs_root_res = engine
+                .lock()
+                .map_err(|_| "lock error".to_string())
+                .map(|mgr| mgr.packs_root());
+            let res = packs_root_res.and_then(|packs_root| {
+                let model_path = packs::ensure_remote_file(
+                    &packs_root,
+                    crate::phase3_ai::DEFAULT_NLM_MODEL_REL,
+                    force,
+                )?;
+                let vocab_path = packs::ensure_remote_file(
+                    &packs_root,
+                    crate::phase3_ai::DEFAULT_NLM_VOCAB_REL,
+                    force,
+                )?;
+                let catalog = packs::load_manifest_catalog(&packs_root);
+                let mut mgr = engine.lock().map_err(|_| "lock error".to_string())?;
+                mgr.reload_ai_model(auto_enable)?;
+                Ok((
+                    model_path.to_string_lossy().to_string(),
+                    vocab_path.to_string_lossy().to_string(),
+                    mgr.ai_settings(),
+                    mgr.ai_status(),
+                    catalog,
+                ))
+            });
+            match res {
+                Ok((model_path, vocab_path, ai, status, catalog)) => write_json(
+                    &mut stream,
+                    "200 OK",
+                    &serde_json::json!({
+                        "ok": true,
+                        "model_path": model_path,
+                        "vocab_path": vocab_path,
+                        "ai": ai,
+                        "status": status,
+                        "catalog": catalog,
+                    }),
+                ),
+                Err(e) => write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &serde_json::json!({ "ok": false, "error": e }),
+                ),
+            }
+        }
+        ("POST", "/api/ai/delete") => {
+            let res = engine
+                .lock()
+                .map_err(|_| "lock error".to_string())
+                .and_then(|mut mgr| {
+                    let packs_root = mgr.packs_root();
+                    let _ = packs::delete_local_file(
+                        &packs_root,
+                        crate::phase3_ai::DEFAULT_NLM_MODEL_REL,
+                    )?;
+                    let _ = packs::delete_local_file(
+                        &packs_root,
+                        crate::phase3_ai::DEFAULT_NLM_VOCAB_REL,
+                    )?;
+                    mgr.reload_ai_model(false)?;
+                    Ok((mgr.ai_settings(), mgr.ai_status(), mgr.packs_catalog()))
+                });
+            match res {
+                Ok((ai, status, catalog)) => write_json(
+                    &mut stream,
+                    "200 OK",
+                    &serde_json::json!({ "ok": true, "ai": ai, "status": status, "catalog": catalog }),
+                ),
+                Err(e) => write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &serde_json::json!({ "ok": false, "error": e }),
+                ),
+            }
+        }
         ("GET", "/api/input_state") => {
             let json = input_state_snapshot(&engine);
             write_json(&mut stream, "200 OK", &json);
@@ -539,6 +623,9 @@ fn handle_http(
                 let catalog = packs::load_manifest_catalog(&packs_root);
                 let mut mgr = engine.lock().map_err(|_| "lock error".to_string())?;
                 mgr.reload_emoji_mapper_if_changed();
+                if rel_path.ends_with(".znlm") || rel_path.ends_with("zime_vocab_16k.json") {
+                    let _ = mgr.reload_ai_model(false);
+                }
                 let stats = mgr.engine_stats();
                 Ok((local.to_string_lossy().to_string(), presets, catalog, stats))
             });

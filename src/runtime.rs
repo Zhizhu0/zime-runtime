@@ -714,6 +714,20 @@ impl ZimeRuntime {
         Ok(())
     }
 
+    /// Force-reload the embedded Phase 3 neural model after downloading/updating/deleting files.
+    /// When `enable_if_disabled` is true, also enables AI and persists config.
+    pub fn reload_ai_model(&mut self, enable_if_disabled: bool) -> Result<(), String> {
+        if enable_if_disabled && !self.config.ai.enabled {
+            self.config.ai.enabled = true;
+            self.config.save_to_file(&self.config_path)?;
+        }
+        self.nlm_engine.reconfigure(self.config.ai.clone());
+        self.nlm_engine.force_reload();
+        events::publish(BusEvent::ConfigChanged);
+        self.emit(RuntimeEvent::ConfigChanged);
+        Ok(())
+    }
+
     fn rebuild_display_entries(&mut self) {
         self.display_entries.clear();
         let all = self.comp.all_candidates();

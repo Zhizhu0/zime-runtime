@@ -123,6 +123,12 @@ const KNOWN_PACK_META: &[PackMeta] = &[
         samples: &["字级三元模型", "多音字消歧"],
     },
     PackMeta {
+        id: "zime_nlm_14m_int8",
+        title: "端侧 14M 增量神经语言模型（Phase 3 · 推荐）",
+        description: "约 13.3 MB 纯 Rust 量化神经词图语言模型（.znlm），后台异步生成 Tab ✦ 语境智能建议。",
+        samples: &["Tab ✦ 智能建议", "14M 纯 Rust", "13.3 MB"],
+    },
+    PackMeta {
         id: "corpus",
         title: "轻量级回退文本语料",
         description: "无二进制模型时的极简文本回退语料（6.7 KB）。",
@@ -569,6 +575,8 @@ pub fn is_release_asset(packs_root: &Path, rel_path: &str) -> bool {
     if lower == "ngram/zh_trigram.bin"
         || lower == "ngram/zh_char_trigram.bin"
         || (lower.starts_with("ngram/") && lower.ends_with(".bin"))
+        || lower == "models/zime_nlm_14m_int8.znlm"
+        || (lower.starts_with("models/") && lower.ends_with(".znlm"))
     {
         return true;
     }
@@ -1538,6 +1546,8 @@ pub fn extract_repo_rel_path(path: &str, packs_root: &Path) -> Option<String> {
         let norm = trimmed.replace('\\', "/");
         if norm.starts_with("dicts/")
             || norm.starts_with("ngram/")
+            || norm.starts_with("models/")
+            || norm.starts_with("vocab/")
             || norm.starts_with("shuangpin/")
             || norm.starts_with("mappings/")
             || norm.starts_with("layouts/")

@@ -46,12 +46,19 @@ pub struct NlmAsyncResult {
     pub latency_ms: u64,
 }
 
+/// Default relative path of the Phase 3 `.znlm` model in `zime-packs` (GitHub Release asset).
+pub const DEFAULT_NLM_MODEL_REL: &str = "models/zime_nlm_14m_int8.znlm";
+/// Default relative path of the Phase 3 16K tokenizer vocabulary in `zime-packs` (GitHub raw file).
+pub const DEFAULT_NLM_VOCAB_REL: &str = "vocab/zime_vocab_16k.json";
+
 /// Live status snapshot exposed to Settings UI (`/api/ai` and `/api/config`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Phase3AiStatus {
     pub enabled: bool,
     pub ready: bool,
     pub running: bool,
+    pub model_downloaded: bool,
+    pub vocab_downloaded: bool,
     pub resolved_model: String,
     pub resolved_vocab: String,
     pub model_size_mb: f64,
@@ -98,10 +105,14 @@ impl Phase3NlmEngine {
     pub fn new(app_root: PathBuf, packs_root: PathBuf, settings: Phase3AiSettings) -> Arc<Self> {
         let mut status = Phase3AiStatus::default();
         status.enabled = settings.enabled;
-        status.resolved_model = resolve_znlm_path(&settings, &app_root)
+        let model_opt = resolve_znlm_path(&settings, &packs_root, &app_root);
+        let vocab_opt = resolve_vocab_path(&packs_root, &app_root);
+        status.model_downloaded = model_opt.is_some();
+        status.vocab_downloaded = vocab_opt.is_some();
+        status.resolved_model = model_opt
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        status.resolved_vocab = resolve_vocab_path(&packs_root, &app_root)
+        status.resolved_vocab = vocab_opt
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
 
@@ -219,13 +230,26 @@ impl Phase3NlmEngine {
     }
 
     pub fn reconfigure(&self, settings: Phase3AiSettings) {
+        self.reconfigure_internal(settings, false);
+    }
+
+    pub fn force_reload(&self) {
+        let cur = self.inner.lock().ok().map(|st| st.settings.clone());
+        if let Some(settings) = cur {
+            self.reconfigure_internal(settings, true);
+        }
+    }
+
+    fn reconfigure_internal(&self, settings: Phase3AiSettings, force_reload: bool) {
         let Ok(mut st) = self.inner.lock() else {
             return;
         };
         st.settings = settings.clone();
         st.status.enabled = settings.enabled;
-        let model_opt = resolve_znlm_path(&settings, &st.app_root);
+        let model_opt = resolve_znlm_path(&settings, &st.packs_root, &st.app_root);
         let vocab_opt = resolve_vocab_path(&st.packs_root, &st.app_root);
+        st.status.model_downloaded = model_opt.is_some();
+        st.status.vocab_downloaded = vocab_opt.is_some();
         st.status.resolved_model = model_opt
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
@@ -250,20 +274,22 @@ impl Phase3NlmEngine {
             st.status.ready = false;
             st.status.running = false;
             st.status.last_error = if st.status.resolved_model.is_empty() {
-                "未找到本地 .znlm 神经语言模型".into()
+                "未下载本地 .znlm 神经语言模型，请点击「从 GitHub 下载模型」".into()
             } else {
-                "未找到 zime_vocab_16k.json 词表".into()
+                "未下载 zime_vocab_16k.json 词表，请点击「从 GitHub 下载模型」".into()
             };
             return;
         };
 
-        // Skip reload if already loaded with the exact same paths
-        if let Some(cur) = &st.loaded {
-            if cur.model_path == mp && cur.vocab_path == vp {
-                st.status.ready = true;
-                st.status.running = true;
-                st.status.last_error.clear();
-                return;
+        // Skip reload if already loaded with the exact same paths (unless forced after cloud update)
+        if !force_reload {
+            if let Some(cur) = &st.loaded {
+                if cur.model_path == mp && cur.vocab_path == vp {
+                    st.status.ready = true;
+                    st.status.running = true;
+                    st.status.last_error.clear();
+                    return;
+                }
             }
         }
 
@@ -309,7 +335,24 @@ impl Phase3NlmEngine {
     pub fn status_snapshot(&self) -> Phase3AiStatus {
         self.inner
             .lock()
-            .map(|st| st.status.clone())
+            .map(|st| {
+                let mut s = st.status.clone();
+                let model_opt = resolve_znlm_path(&st.settings, &st.packs_root, &st.app_root);
+                let vocab_opt = resolve_vocab_path(&st.packs_root, &st.app_root);
+                s.model_downloaded = model_opt.is_some();
+                s.vocab_downloaded = vocab_opt.is_some();
+                if let Some(p) = model_opt {
+                    s.resolved_model = p.to_string_lossy().into_owned();
+                } else {
+                    s.resolved_model.clear();
+                }
+                if let Some(p) = vocab_opt {
+                    s.resolved_vocab = p.to_string_lossy().into_owned();
+                } else {
+                    s.resolved_vocab.clear();
+                }
+                s
+            })
             .unwrap_or_default()
     }
 
@@ -582,8 +625,12 @@ fn load_nlm_pair(model_path: &Path, vocab_path: &Path) -> Result<LoadedNlm, Stri
     })
 }
 
-/// Auto-discover local `zime_nlm_14m_int8.znlm`.
-pub fn resolve_znlm_path(settings: &Phase3AiSettings, app_root: &Path) -> Option<PathBuf> {
+/// Auto-discover local `zime_nlm_14m_int8.znlm` (prioritizing `packs_root/models/` downloaded from GitHub).
+pub fn resolve_znlm_path(
+    settings: &Phase3AiSettings,
+    packs_root: &Path,
+    app_root: &Path,
+) -> Option<PathBuf> {
     let explicit = settings.model_path.trim();
     if !explicit.is_empty() {
         let p = PathBuf::from(explicit);
@@ -592,32 +639,33 @@ pub fn resolve_znlm_path(settings: &Phase3AiSettings, app_root: &Path) -> Option
         }
     }
     let candidates = [
+        packs_root.join("models").join("zime_nlm_14m_int8.znlm"),
         app_root.join("models").join("zime_nlm_14m_int8.znlm"),
         app_root.join("zime_nlm_14m_int8.znlm"),
-        PathBuf::from(r"C:\aigc\zime\models\zime_nlm_14m_int8.znlm"),
     ];
     for p in candidates {
         if p.is_file() {
             return Some(p);
         }
     }
-    if let Ok(rd) = fs::read_dir(app_root.join("models")) {
-        for ent in rd.flatten() {
-            let p = ent.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("znlm") && p.is_file() {
-                return Some(p);
+    for dir in [packs_root.join("models"), app_root.join("models")] {
+        if let Ok(rd) = fs::read_dir(dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("znlm") && p.is_file() {
+                    return Some(p);
+                }
             }
         }
     }
     None
 }
 
-/// Auto-discover `zime_vocab_16k.json`.
+/// Auto-discover `zime_vocab_16k.json` (prioritizing `packs_root/vocab/` downloaded from GitHub).
 pub fn resolve_vocab_path(packs_root: &Path, app_root: &Path) -> Option<PathBuf> {
     let candidates = [
         packs_root.join("vocab").join("zime_vocab_16k.json"),
         app_root.join("vocab").join("zime_vocab_16k.json"),
-        PathBuf::from(r"C:\aigc\zime\zime-packs\vocab\zime_vocab_16k.json"),
     ];
     candidates.into_iter().find(|p| p.is_file())
 }

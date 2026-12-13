@@ -434,19 +434,22 @@ input[type="range"] { accent-color: var(--accent); cursor: pointer; }
         </div>
         <div class="ch-card" style="margin-bottom:12px">
           <div class="ch-head" style="margin-bottom:4px">
-            <span class="ch-tag"><span class="ch-pill" style="background:#6366f1"></span>启用端侧神经语言模型同步重排</span>
+            <span class="ch-tag"><span class="ch-pill" style="background:#6366f1"></span>启用端侧神经语言模型（Tab ✦ 建议）</span>
             <label class="switch">
               <input type="checkbox" id="chkPhase3Enabled" onchange="savePhase3Ai()" />
               <span class="slider"></span>
             </label>
           </div>
           <div id="phase3AiStatusText" style="font-size:12px;color:var(--muted);line-height:1.6">
-            留空路径时将自动探测本地 <code>zime_nlm_14m_int8.znlm</code> 模型
+            留空路径时将自动加载资源中心从 GitHub 下载的 <code>zime_nlm_14m_int8.znlm</code> 模型与词表
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+            <button class="btn btn-sm btn-primary" id="btnGoPhase3Resource" onclick="switchTab('packs');setPacksSubTab('core')">前往资源中心从 GitHub 下载模型（13.3 MB）</button>
           </div>
         </div>
         <div style="margin-bottom:10px">
-          <div style="font-size:12px;color:var(--muted);margin-bottom:4px"><code>.znlm</code> 模型路径（留空自动探测）</div>
-          <input type="text" id="inpPhase3Model" placeholder="例如 C:\aigc\zime\models\zime_nlm_14m_int8.znlm" style="width:100%;font-family:monospace;font-size:12px" />
+          <div style="font-size:12px;color:var(--muted);margin-bottom:4px">自定义 <code>.znlm</code> 模型路径（可选，留空自动使用 GitHub 下载模型）</div>
+          <input type="text" id="inpPhase3Model" placeholder="留空自动探测已下载的 zime_nlm_14m_int8.znlm" style="width:100%;font-family:monospace;font-size:12px" />
         </div>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
           <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;cursor:pointer">
@@ -855,7 +858,7 @@ input[type="range"] { accent-color: var(--accent); cursor: pointer; }
         </div>
         <div id="downloadProgressBanner" class="dl-banner" style="display:none"></div>
         <div id="packsSubTabs" style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
-          <button class="btn btn-sm btn-primary" data-sub="core" onclick="setPacksSubTab('core')">核心词库与 N-gram</button>
+          <button class="btn btn-sm btn-primary" data-sub="core" onclick="setPacksSubTab('core')">核心词库与语言模型</button>
           <button class="btn btn-sm" data-sub="schemes" onclick="setPacksSubTab('schemes')">双拼 / 映射 / 布局</button>
           <button class="btn btn-sm" data-sub="domains" onclick="setPacksSubTab('domains')">领域词典包</button>
           <button class="btn btn-sm" data-sub="games" onclick="setPacksSubTab('games')">游戏黑话词典</button>
@@ -1695,6 +1698,15 @@ function renderInputHabits() {
   refreshPhase3Ai();
 }
 
+let PHASE3_DOWNLOADING = false;
+let PHASE3_AI_CFG = null;
+let PHASE3_AI_STATUS = null;
+
+function getPhase3CatalogAsset() {
+  const arr = (CATALOG && CATALOG.release_assets) || [];
+  return arr.find(it => it && (it.id === 'zime_nlm_14m_int8' || String(it.path || '').endsWith('.znlm'))) || null;
+}
+
 async function refreshPhase3Ai() {
   try {
     const r = await fetch('/api/ai');
@@ -1702,16 +1714,23 @@ async function refreshPhase3Ai() {
     if (!d.ok) return;
     const ai = d.ai || {};
     const st = d.status || {};
+    PHASE3_AI_CFG = ai;
+    PHASE3_AI_STATUS = st;
     const chkEn = document.getElementById('chkPhase3Enabled');
     const inpM = document.getElementById('inpPhase3Model');
     const chkH = document.getElementById('chkPhase3CollectHard');
     const badge = document.getElementById('phase3AiBadge');
     const info = document.getElementById('phase3AiStatusText');
+    const btnGo = document.getElementById('btnGoPhase3Resource');
+    const downloaded = !!(st.model_downloaded && st.vocab_downloaded);
+    const catAsset = getPhase3CatalogAsset();
+    const hasUpdate = downloaded && !!(catAsset && catAsset.has_update);
     if (chkEn) chkEn.checked = !!ai.enabled;
     if (inpM && document.activeElement !== inpM) inpM.value = ai.model_path || '';
     if (chkH) chkH.checked = !!ai.collect_hard_examples;
     if (badge) {
-      if (!ai.enabled) { badge.textContent = '未启用'; }
+      if (!downloaded && !st.ready) { badge.textContent = '未下载'; }
+      else if (!ai.enabled) { badge.textContent = '已下载 · 未启用'; }
       else if (st.ready) {
         const sz = st.model_size_mb ? `${st.model_size_mb} MB` : '就绪';
         badge.textContent = `已加载 · ${st.last_latency_ms ? st.last_latency_ms + 'ms' : sz}`;
@@ -1719,13 +1738,111 @@ async function refreshPhase3Ai() {
       else if (st.last_error) { badge.textContent = '异常'; }
       else { badge.textContent = '加载模型中…'; }
     }
-    if (info) {
-      const mShow = st.resolved_model || '(未探测到 .znlm 模型)';
-      const errPart = st.last_error ? ` ｜ <span style="color:#ef4444">${st.last_error}</span>` : '';
-      const szPart = st.model_size_mb ? ` (${st.model_size_mb} MB)` : '';
-      info.innerHTML = `模型：<code>${mShow}</code>${szPart} ｜ 重排次数 ${st.requests_ok || 0}${errPart}`;
+    if (btnGo) {
+      if (!downloaded) {
+        btnGo.textContent = '前往资源中心从 GitHub 下载模型（13.3 MB）';
+        btnGo.className = 'btn btn-sm btn-primary';
+      } else if (hasUpdate) {
+        btnGo.textContent = '发现模型新版本 · 前往资源中心更新';
+        btnGo.className = 'btn btn-sm btn-primary';
+      } else {
+        btnGo.textContent = '在资源中心管理模型';
+        btnGo.className = 'btn btn-sm';
+      }
     }
+    if (info) {
+      const mShow = st.resolved_model || '(尚未下载，请前往资源中心从 GitHub 获取)';
+      const errPart = st.last_error ? ` ｜ <span style="color:#ef4444">${escHtml(st.last_error)}</span>` : '';
+      const szPart = st.model_size_mb ? ` (${st.model_size_mb} MB)` : '';
+      info.innerHTML = `模型：<code>${escHtml(mShow)}</code>${szPart} ｜ 建议次数 ${st.requests_ok || 0}${errPart}`;
+    }
+    renderDictPacks();
   } catch (_) {}
+}
+
+async function togglePhase3AiFromCatalog(enable) {
+  const base = PHASE3_AI_CFG || {};
+  const payload = {
+    enabled: !!enable,
+    model_path: (base.model_path || '').trim(),
+    server_bin_path: '',
+    endpoint_url: '',
+    threads: 1,
+    debounce_ms: 0,
+    collect_hard_examples: !!base.collect_hard_examples,
+  };
+  try {
+    const r = await fetch('/api/ai', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const d = await r.json();
+    if (d.ok) {
+      toast(enable ? '已启用端侧神经语言模型（Tab ✦ 建议）' : '已停用端侧神经语言模型', false);
+      await refreshPhase3Ai();
+    } else {
+      toast('操作失败: ' + (d.error || '未知错误'), true);
+    }
+  } catch (e) {
+    toast('请求失败: ' + (e.message || e), true);
+  }
+}
+
+async function downloadPhase3Ai(force) {
+  if (PHASE3_DOWNLOADING) return;
+  PHASE3_DOWNLOADING = true;
+  const key = 'models/zime_nlm_14m_int8.znlm';
+  ACTIVE_DOWNLOADS.add(key);
+  LAST_DL_BANNER = { kind: 'downloading', text: '正在从 GitHub 下载端侧神经语言模型（13.3 MB）...', pct: null, detail: '连接中...' };
+  renderDictPacks();
+  renderDownloadBanner();
+  startProgressTracking('正在从 GitHub 下载端侧神经语言模型...');
+  try {
+    const r = await fetch('/api/ai/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ force: !!force, enable: true }),
+    });
+    const d = await r.json();
+    if (d.ok) {
+      if (d.catalog) CATALOG = d.catalog;
+      LAST_DL_BANNER = { kind: 'ok', text: '✓ 端侧神经语言模型已从 GitHub 下载并启用', pct: 100, detail: d.model_path || '' };
+      renderDownloadBanner();
+      toast('端侧神经语言模型已下载并启用', false);
+    } else {
+      const err = d.error || '下载失败';
+      LAST_DL_BANNER = { kind: 'err', text: '✗ 模型下载失败', pct: null, detail: err };
+      renderDownloadBanner();
+      toast('模型下载失败: ' + err, true);
+    }
+  } catch (e) {
+    LAST_DL_BANNER = { kind: 'err', text: '✗ 模型下载请求失败', pct: null, detail: e.message || String(e) };
+    renderDownloadBanner();
+    toast('模型下载请求失败: ' + (e.message || e), true);
+  } finally {
+    PHASE3_DOWNLOADING = false;
+    ACTIVE_DOWNLOADS.delete(key);
+    if (ACTIVE_DOWNLOADS.size === 0) stopProgressTracking();
+    await refreshPhase3Ai();
+  }
+}
+
+async function deletePhase3Ai() {
+  if (PHASE3_DOWNLOADING) return;
+  try {
+    const r = await fetch('/api/ai/delete', { method: 'POST' });
+    const d = await r.json();
+    if (d.ok) {
+      if (d.catalog) CATALOG = d.catalog;
+      toast('已删除本地下载的端侧神经语言模型', false);
+      await refreshPhase3Ai();
+    } else {
+      toast('删除失败: ' + (d.error || '未知错误'), true);
+    }
+  } catch (e) {
+    toast('删除请求失败: ' + (e.message || e), true);
+  }
 }
 
 async function savePhase3Ai() {
@@ -1746,13 +1863,13 @@ async function savePhase3Ai() {
     });
     const d = await r.json();
     if (d.ok) {
-      toast(payload.enabled ? '已启用纯 Rust 端侧神经语言模型' : '已关闭端侧神经语言模型', 'ok');
+      toast(payload.enabled ? '已启用纯 Rust 端侧神经语言模型' : '已关闭端侧神经语言模型', false);
       setTimeout(refreshPhase3Ai, 200);
     } else {
-      toast('保存失败: ' + (d.error || '未知错误'), 'err');
+      toast('保存失败: ' + (d.error || '未知错误'), true);
     }
   } catch (e) {
-    toast('请求失败: ' + e, 'err');
+    toast('请求失败: ' + e, true);
   }
 }
 
@@ -2734,6 +2851,7 @@ function renderDictPacks() {
       const slotFor = item => {
         const id = String(item.id || '');
         const p = String(item.path || '');
+        if (p.toLowerCase().endsWith('.znlm') || id === 'zime_nlm_14m_int8') return ['phase3_nlm', '端侧神经模型 (Phase 3)'];
         if (id.includes('char')) return ['char_lm_bin', '字级 3-gram'];
         if (id.includes('corpus') || p.endsWith('.txt')) return ['corpus_path', '文本回退语料'];
         return ['lm_bin', '词级 3-gram'];
@@ -2741,36 +2859,51 @@ function renderDictPacks() {
       ngEl.innerHTML = combined.map(item => {
         const [slot, slotLbl] = slotFor(item);
         const rel = String(item.path || '').replace(/\\/g, '/');
-        const isRelease = item.distribution === 'release';
+        const isPhase3Nlm = slot === 'phase3_nlm';
         const lp = normPath(item.local_path);
-        const curVal = slot ? normPath(CFG[slot] || '') : '';
-        const active = slot
-          ? (!!curVal && (curVal === lp || curVal === normPath(rel) || curVal.endsWith('/' + normPath(rel))))
-          : !!item.downloaded;
+        const curVal = slot && !isPhase3Nlm ? normPath(CFG[slot] || '') : '';
+        const active = isPhase3Nlm
+          ? (!!item.downloaded && !!(PHASE3_AI_CFG && PHASE3_AI_CFG.enabled))
+          : (slot
+              ? (!!curVal && (curVal === lp || curVal === normPath(rel) || curVal.endsWith('/' + normPath(rel))))
+              : !!item.downloaded);
         const hasUpd = !!item.downloaded && !!item.has_update;
-        const dlBusy = ACTIVE_DOWNLOADS.has(rel);
+        const dlBusy = ACTIVE_DOWNLOADS.has(rel) || (isPhase3Nlm && PHASE3_DOWNLOADING);
         const opBusy = ACTIVE_LOCAL_OPS.has(rel);
         const busy = dlBusy || opBusy;
         const sz = fmtBytes(item.size_bytes);
         const updBtn = hasUpd
-          ? (slot && active
-              ? `<button class="btn btn-sm" style="${updateBtnStyle}" ${busy ? 'disabled' : ''} onclick="configNgram(${jsArg(rel)}, ${jsArg(slot)}, true, true, true)">${dlBusy ? '更新中...' : '更新'}</button>`
-              : `<button class="btn btn-sm" style="${updateBtnStyle}" ${busy ? 'disabled' : ''} onclick="downloadPackAsset(${jsArg(rel)}, true)">${dlBusy ? '更新中...' : '更新'}</button>`)
+          ? (isPhase3Nlm
+              ? `<button class="btn btn-sm" style="${updateBtnStyle}" ${busy ? 'disabled' : ''} onclick="downloadPhase3Ai(true)">${dlBusy ? '更新中...' : '更新'}</button>`
+              : (slot && active
+                  ? `<button class="btn btn-sm" style="${updateBtnStyle}" ${busy ? 'disabled' : ''} onclick="configNgram(${jsArg(rel)}, ${jsArg(slot)}, true, true, true)">${dlBusy ? '更新中...' : '更新'}</button>`
+                  : `<button class="btn btn-sm" style="${updateBtnStyle}" ${busy ? 'disabled' : ''} onclick="downloadPackAsset(${jsArg(rel)}, true)">${dlBusy ? '更新中...' : '更新'}</button>`))
           : '';
-        const actionBtns = slot
+        const actionBtns = isPhase3Nlm
           ? `
               ${updBtn}
               ${active
-                ? `<button class="btn btn-sm btn-danger" ${busy ? 'disabled' : ''} onclick="configNgram(${jsArg(rel)}, ${jsArg(slot)}, false, false, true)">${opBusy ? '处理中...' : '停用'}</button>`
-                : `<button class="btn btn-sm btn-primary" ${busy ? 'disabled' : ''} onclick="configNgram(${jsArg(rel)}, ${jsArg(slot)}, true, false, ${item.downloaded ? 'true' : 'false'})">${dlBusy ? '下载中...' : (opBusy ? '重载中...' : (item.downloaded ? '启用并重载' : '下载并启用'))}</button>`
+                ? `<button class="btn btn-sm btn-danger" ${busy ? 'disabled' : ''} onclick="togglePhase3AiFromCatalog(false)">${opBusy ? '处理中...' : '停用'}</button>`
+                : (item.downloaded
+                    ? `<button class="btn btn-sm btn-primary" ${busy ? 'disabled' : ''} onclick="togglePhase3AiFromCatalog(true)">启用</button>`
+                    : `<button class="btn btn-sm btn-primary" ${busy ? 'disabled' : ''} onclick="downloadPhase3Ai(false)">${dlBusy ? '下载中...' : '下载并启用'}</button>`)
               }
-              ${item.downloaded && !active ? `<button class="btn btn-sm" ${busy ? 'disabled' : ''} onclick="deleteLocalAsset(${jsArg(rel)})">删本地</button>` : ''}
+              ${item.downloaded && !active ? `<button class="btn btn-sm" ${busy ? 'disabled' : ''} onclick="deletePhase3Ai()">删本地</button>` : ''}
             `
-          : `
-              ${updBtn}
-              ${!item.downloaded ? `<button class="btn btn-sm btn-primary" ${busy ? 'disabled' : ''} onclick="downloadPackAsset(${jsArg(rel)}, false)">${dlBusy ? '下载中...' : '下载缓存'}</button>` : ''}
-              ${item.downloaded ? `<button class="btn btn-sm" ${busy ? 'disabled' : ''} onclick="deleteLocalAsset(${jsArg(rel)})">删本地</button>` : ''}
-            `;
+          : (slot
+              ? `
+                  ${updBtn}
+                  ${active
+                    ? `<button class="btn btn-sm btn-danger" ${busy ? 'disabled' : ''} onclick="configNgram(${jsArg(rel)}, ${jsArg(slot)}, false, false, true)">${opBusy ? '处理中...' : '停用'}</button>`
+                    : `<button class="btn btn-sm btn-primary" ${busy ? 'disabled' : ''} onclick="configNgram(${jsArg(rel)}, ${jsArg(slot)}, true, false, ${item.downloaded ? 'true' : 'false'})">${dlBusy ? '下载中...' : (opBusy ? '重载中...' : (item.downloaded ? '启用并重载' : '下载并启用'))}</button>`
+                  }
+                  ${item.downloaded && !active ? `<button class="btn btn-sm" ${busy ? 'disabled' : ''} onclick="deleteLocalAsset(${jsArg(rel)})">删本地</button>` : ''}
+                `
+              : `
+                  ${updBtn}
+                  ${!item.downloaded ? `<button class="btn btn-sm btn-primary" ${busy ? 'disabled' : ''} onclick="downloadPackAsset(${jsArg(rel)}, false)">${dlBusy ? '下载中...' : '下载缓存'}</button>` : ''}
+                  ${item.downloaded ? `<button class="btn btn-sm" ${busy ? 'disabled' : ''} onclick="deleteLocalAsset(${jsArg(rel)})">删本地</button>` : ''}
+                `);
         return `
           <div data-update-path="${escAttr(rel)}" style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 14px;border:1px solid var(--card-border);border-radius:11px;background:var(--input-bg)">
             <div style="flex:1;min-width:0">
@@ -3294,7 +3427,7 @@ function updatePacksSubTabBadges(updatables) {
     if (counts[it.subTab] !== undefined) counts[it.subTab] += 1;
   }
   const labels = {
-    core: '核心词库与 N-gram',
+    core: '核心词库与语言模型',
     schemes: '双拼 / 映射 / 布局',
     domains: '领域词典包',
     games: '游戏黑话词典',
