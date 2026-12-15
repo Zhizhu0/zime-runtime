@@ -5,7 +5,8 @@ use crate::loader::{AssetLoader, EmojiFilesStamp, LoadedAssets};
 use crate::logger::log_line;
 use crate::packs;
 use crate::phase3_ai::{
-    append_hard_example_jsonl, NlmAsyncJob, NlmAsyncResult, Phase3AiStatus, Phase3NlmEngine,
+    append_hard_example_jsonl, HardExampleRecord, NlmAsyncJob, NlmAsyncResult, Phase3AiStatus,
+    Phase3NlmEngine,
 };
 use crate::shortcuts::{KeyCode, ModifierKey, Modifiers, ShortcutAction, ShortcutTracker};
 use crate::user_store::UserProfileManager;
@@ -21,6 +22,10 @@ use zime_core::{
 };
 
 pub const PAGE_SIZE: usize = 7;
+/// Maximum recently committed characters retained across sentences/chat messages for AI `<L>` context.
+pub const RECENT_COMMITTED_MAX_CHARS: usize = 50;
+/// Idle expiry window for cross-sentence committed history (5 minutes).
+const RECENT_COMMITTED_TTL: Duration = Duration::from_secs(300);
 
 /// Inline setting toggle action attached to a special command candidate (e.g. typing `英` surfaces
 /// `⚙ 切换为英文符号` right after `英` when currently in Chinese punctuation mode).
@@ -133,6 +138,19 @@ struct QueuedKey {
 }
 
 #[derive(Debug, Clone)]
+struct ActiveAiSuggestion {
+    gen_id: u64,
+    candidate: Candidate,
+    /// True when produced by 1-key initial Chinese word/phrase autocomplete (not a coarse rerank).
+    is_completion: bool,
+    /// True when the suggestion cleared the UI confidence threshold and is visible as `Tab ✦`;
+    /// false when suppressed by the threshold (retained silently for hard-example logging).
+    shown: bool,
+    /// Fused score margin `best_fused - coarse_top1_fused` when available.
+    margin: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
 struct HardExampleSnapshot {
     page: String,
     left: String,
@@ -141,6 +159,8 @@ struct HardExampleSnapshot {
     compressed_candidates: String,
     top1: String,
     ai_suggestion: String,
+    ai_shown: bool,
+    ai_margin: Option<f64>,
 }
 
 /// Preloaded runtime bundle built off the main thread for instant cold-start boot.
@@ -182,6 +202,10 @@ pub struct ZimeRuntime {
     paired_punct_open: HashMap<char, bool>,
     last_paired_punct_key: Option<char>,
     rolling_left: String,
+    /// Cross-sentence sliding window of the latest ~50 committed characters (preserved across
+    /// idle `Enter` sends in chat apps and focus bounces; expires after `RECENT_COMMITTED_TTL`).
+    recent_committed: String,
+    last_commit_time: Instant,
     active_right_context: String,
     last_activity: Instant,
     last_key_time: Instant,
@@ -189,7 +213,7 @@ pub struct ZimeRuntime {
     context_trigger: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     nlm_engine: Arc<Phase3NlmEngine>,
     ai_generation_id: u64,
-    ai_suggestion: Option<(u64, Candidate)>,
+    ai_suggestion: Option<ActiveAiSuggestion>,
     pending_hard_snapshot: Option<HardExampleSnapshot>,
 }
 
@@ -368,6 +392,8 @@ impl ZimeRuntime {
             paired_punct_open: HashMap::new(),
             last_paired_punct_key: None,
             rolling_left: String::new(),
+            recent_committed: String::new(),
+            last_commit_time: Instant::now() - RECENT_COMMITTED_TTL,
             active_right_context: String::new(),
             last_activity: Instant::now() - Duration::from_secs(60),
             last_key_time: Instant::now() - Duration::from_secs(60),
@@ -562,11 +588,70 @@ impl ZimeRuntime {
         }
     }
 
-    fn effective_left_for_nlm(&self) -> String {
-        if self.comp.committed_text().is_empty() {
-            self.rolling_left.clone()
+    /// Snapshot of the cross-sentence recently committed text (up to 50 chars) if not expired.
+    pub fn recent_committed_snapshot(&self) -> String {
+        if self.recent_committed.is_empty()
+            || self.last_commit_time.elapsed() > RECENT_COMMITTED_TTL
+        {
+            String::new()
         } else {
-            format!("{}{}", self.rolling_left, self.comp.committed_text())
+            self.recent_committed.clone()
+        }
+    }
+
+    fn effective_left_for_nlm(&self) -> String {
+        let recent = self.recent_committed_snapshot();
+        let base = if self.rolling_left.is_empty() {
+            recent
+        } else if !recent.is_empty()
+            && self.rolling_left.chars().count() < RECENT_COMMITTED_MAX_CHARS
+            && recent.ends_with(&self.rolling_left)
+        {
+            recent
+        } else {
+            self.rolling_left.clone()
+        };
+        let combined = if self.comp.committed_text().is_empty() {
+            base
+        } else {
+            format!("{}{}", base, self.comp.committed_text())
+        };
+        let count = combined.chars().count();
+        if count > RECENT_COMMITTED_MAX_CHARS {
+            let skip = count - RECENT_COMMITTED_MAX_CHARS;
+            combined
+                .char_indices()
+                .nth(skip)
+                .map(|(bidx, _)| combined[bidx..].to_string())
+                .unwrap_or(combined)
+        } else {
+            combined
+        }
+    }
+
+    fn capture_hard_example_snapshot(&self, ai_sug_override: Option<String>) -> HardExampleSnapshot {
+        let all = self.comp.all_candidates();
+        let top1 = all.first().map(|c| c.text.clone()).unwrap_or_default();
+        let cand_strs: Vec<String> = all.iter().take(50).map(|c| c.text.clone()).collect();
+        let compressed = zime_core::compress_candidates(&cand_strs, 50);
+        let active_ai = self
+            .ai_suggestion
+            .as_ref()
+            .filter(|s| s.gen_id == self.ai_generation_id && !s.is_completion);
+        let ai_suggestion = ai_sug_override
+            .unwrap_or_else(|| active_ai.map(|s| s.candidate.text.clone()).unwrap_or_default());
+        let ai_shown = active_ai.map(|s| s.shown).unwrap_or(false);
+        let ai_margin = active_ai.and_then(|s| s.margin);
+        HardExampleSnapshot {
+            page: self.context_mgr.page_excerpt_snapshot(),
+            left: self.effective_left_for_nlm(),
+            right: self.active_right_context.clone(),
+            keys: self.comp.remaining_raw(),
+            compressed_candidates: compressed,
+            top1,
+            ai_suggestion,
+            ai_shown,
+            ai_margin,
         }
     }
 
@@ -626,27 +711,49 @@ impl ZimeRuntime {
             return;
         }
         let tokens = self.comp.remaining_tokens();
-        if tokens.len() < 4 {
+        let left = self.effective_left_for_nlm();
+        let page = self.context_mgr.page_excerpt_snapshot();
+        let raw_keys = self.comp.remaining_raw();
+        let is_single_alpha_with_ctx = tokens.len() == 1
+            && raw_keys.len() == 1
+            && raw_keys.bytes().all(|b| b.is_ascii_lowercase())
+            && (!left.is_empty() || !page.is_empty());
+        if tokens.is_empty()
+            || (tokens.len() == 1 && !is_single_alpha_with_ctx)
+            || (tokens.len() >= 2 && tokens.len() < 4 && left.is_empty() && page.is_empty())
+        {
             self.nlm_engine.cancel_pending();
             return;
         }
-        let coarse_top1 = self
+        let rem_len = tokens.len();
+        let coarse_candidates: Vec<zime_core::Candidate> = self
             .comp
             .all_candidates()
+            .iter()
+            .filter(|c| c.consumed_len == rem_len && !c.segments.is_empty())
+            .take(12)
+            .cloned()
+            .collect();
+        let coarse_top1 = coarse_candidates
             .first()
             .map(|c| c.text.clone())
             .unwrap_or_default();
+        if !is_single_alpha_with_ctx && coarse_candidates.len() < 2 && rem_len < 4 {
+            self.nlm_engine.cancel_pending();
+            return;
+        }
         self.nlm_engine.submit_async(NlmAsyncJob {
             gen_id: self.ai_generation_id,
-            raw_keys: self.comp.remaining_raw(),
+            raw_keys,
             tokens: tokens.to_vec(),
             engine: Arc::clone(&self.engine),
             ctx_snap: self.context_mgr.snapshot(),
             user_view: self.user_store.view_arc(),
-            page: self.context_mgr.page_excerpt_snapshot(),
-            left: self.effective_left_for_nlm(),
+            page,
+            left,
             right: self.active_right_context.clone(),
             coarse_top1,
+            coarse_candidates,
             now_ts: self.user_store.effective_now_ts(),
         });
     }
@@ -664,14 +771,25 @@ impl ZimeRuntime {
         {
             return;
         }
-        self.ai_suggestion = Some((res.gen_id, res.candidate));
-        self.emit(RuntimeEvent::CandidateChanged);
+        let should_show = res.should_show;
+        self.ai_suggestion = Some(ActiveAiSuggestion {
+            gen_id: res.gen_id,
+            candidate: res.candidate,
+            is_completion: res.is_completion,
+            shown: should_show,
+            margin: res.margin,
+        });
+        if should_show {
+            self.emit(RuntimeEvent::CandidateChanged);
+        }
     }
 
     /// Commit the active `Tab ✦` AI suggestion if present, otherwise commit candidate #1 (same as Space).
     pub fn commit_ai_or_top1(&mut self) -> KeyOutcome {
-        if let Some((gid, cand)) = self.ai_suggestion.clone() {
-            if gid == self.ai_generation_id && !cand.text.is_empty() {
+        if let Some(active) = self.ai_suggestion.clone() {
+            let cand = active.candidate;
+            if active.shown && active.gen_id == self.ai_generation_id && !cand.text.is_empty() {
+                let from_partial = !self.comp.committed_segments().is_empty();
                 let mut segs = self.comp.committed_segments().to_vec();
                 segs.extend(cand.segments.iter().cloned());
                 let final_text = format!("{}{}", self.comp.committed_text(), cand.text);
@@ -680,14 +798,64 @@ impl ZimeRuntime {
                 } else {
                     Some(self.rolling_left.as_str())
                 };
+                let all = self.comp.all_candidates();
+                let top1_txt = all.first().map(|c| c.text.clone()).unwrap_or_default();
+                let ai_rank_in_coarse = all
+                    .iter()
+                    .position(|c| c.text == cand.text)
+                    .unwrap_or(all.len());
+                let raw_code = self.comp.remaining_raw();
+                // 1-key AI word autocomplete is predictive continuation rather than a 3-gram
+                // decoding error, so never demote the single-char #1 or pollute hard_examples.jsonl.
+                let hard_snap = if self.config.ai.collect_hard_examples && !active.is_completion {
+                    Some(
+                        self.pending_hard_snapshot
+                            .take()
+                            .unwrap_or_else(|| self.capture_hard_example_snapshot(Some(cand.text.clone()))),
+                    )
+                } else {
+                    self.pending_hard_snapshot = None;
+                    None
+                };
+                if !active.is_completion && !top1_txt.is_empty() && top1_txt != final_text {
+                    self.user_store
+                        .demote_rejected_top1(&self.engine, &raw_code, &top1_txt);
+                }
                 self.user_store.record_commit_segments_with_emoji(
                     &self.engine,
                     &segs,
                     left_opt,
-                    !self.comp.committed_segments().is_empty(),
+                    from_partial,
                     Some(&self.emoji_mapper),
                 );
                 self.user_store.autosave_if_due();
+                if let Some(snap) = hard_snap {
+                    if !snap.top1.is_empty() && snap.top1 != final_text {
+                        append_hard_example_jsonl(
+                            &self.app_root,
+                            &HardExampleRecord {
+                                page: &snap.page,
+                                left: &snap.left,
+                                right: &snap.right,
+                                keys: &snap.keys,
+                                compressed_candidates: &snap.compressed_candidates,
+                                top1: &snap.top1,
+                                ai_suggestion: if snap.ai_suggestion.is_empty() {
+                                    &cand.text
+                                } else {
+                                    &snap.ai_suggestion
+                                },
+                                target: &final_text,
+                                selected_rank: ai_rank_in_coarse,
+                                from_partial_selection: from_partial,
+                                commit_source: "ai_tab",
+                                ai_accepted: true,
+                                ai_shown: true,
+                                ai_margin: snap.ai_margin.or(active.margin),
+                            },
+                        );
+                    }
+                }
                 let out_text = self.convert_output_script(&final_text);
                 self.append_rolling_left(&final_text);
                 self.clear_composition();
@@ -950,9 +1118,12 @@ impl ZimeRuntime {
             })
             .collect();
 
-        let ai_suggestion = self.ai_suggestion.as_ref().and_then(|(gid, cand)| {
-            if *gid == self.ai_generation_id && !cand.text.is_empty() {
-                Some(self.convert_output_script(cand.display_str()))
+        let ai_suggestion = self.ai_suggestion.as_ref().and_then(|active| {
+            if active.shown
+                && active.gen_id == self.ai_generation_id
+                && !active.candidate.text.is_empty()
+            {
+                Some(self.convert_output_script(active.candidate.display_str()))
             } else {
                 None
             }
@@ -1054,6 +1225,7 @@ impl ZimeRuntime {
         hotwords: &[String],
     ) {
         self.rolling_left = left.to_string();
+        self.recent_committed.clear();
         self.active_right_context = right.to_string();
         self.context_mgr
             .set_full(0, page_text, hotwords, &self.engine);
@@ -1065,6 +1237,7 @@ impl ZimeRuntime {
 
     pub fn clear_context(&mut self) {
         self.rolling_left.clear();
+        self.recent_committed.clear();
         self.active_right_context.clear();
         self.user_store.clear_recent_context();
         self.context_mgr.clear();
@@ -1084,6 +1257,52 @@ impl ZimeRuntime {
             let skip = count - 64;
             if let Some((bidx, _)) = self.rolling_left.char_indices().nth(skip) {
                 self.rolling_left.drain(..bidx);
+            }
+        }
+        self.append_recent_committed(text);
+    }
+
+    fn append_recent_committed(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.last_commit_time.elapsed() > RECENT_COMMITTED_TTL {
+            self.recent_committed.clear();
+        }
+        self.recent_committed.push_str(text);
+        let count = self.recent_committed.chars().count();
+        if count > RECENT_COMMITTED_MAX_CHARS {
+            let skip = count - RECENT_COMMITTED_MAX_CHARS;
+            if let Some((bidx, _)) = self.recent_committed.char_indices().nth(skip) {
+                self.recent_committed.drain(..bidx);
+            }
+        }
+        self.last_commit_time = Instant::now();
+    }
+
+    fn append_recent_committed_boundary(&mut self) {
+        if self.recent_committed.is_empty()
+            || self.last_commit_time.elapsed() > RECENT_COMMITTED_TTL
+        {
+            return;
+        }
+        let needs_sep = self
+            .recent_committed
+            .chars()
+            .last()
+            .map(|c| {
+                !c.is_whitespace()
+                    && !matches!(c, '。' | '！' | '？' | '；' | '.' | '!' | '?' | ';')
+            })
+            .unwrap_or(false);
+        if needs_sep {
+            self.recent_committed.push(' ');
+            let count = self.recent_committed.chars().count();
+            if count > RECENT_COMMITTED_MAX_CHARS {
+                let skip = count - RECENT_COMMITTED_MAX_CHARS;
+                if let Some((bidx, _)) = self.recent_committed.char_indices().nth(skip) {
+                    self.recent_committed.drain(..bidx);
+                }
             }
         }
     }
@@ -1482,10 +1701,15 @@ impl ZimeRuntime {
         // Idle Enter/Backspace rolling-left & context trigger maintenance
         if !self.is_composing() {
             if key == KeyCode::Backspace {
-                self.rolling_left.pop();
+                if let Some(popped) = self.rolling_left.pop() {
+                    if self.recent_committed.ends_with(popped) {
+                        self.recent_committed.pop();
+                    }
+                }
                 self.rollback_paired_punct_on_backspace();
             } else if key == KeyCode::Enter {
                 self.rolling_left.clear();
+                self.append_recent_committed_boundary();
                 self.active_right_context.clear();
                 self.last_paired_punct_key = None;
                 self.trigger_context_capture(false);
@@ -1980,6 +2204,18 @@ impl ZimeRuntime {
                 }
             }
             DisplayEntry::Normal(core_idx) => {
+                let rejected_top1 = if core_idx > 0 {
+                    let all = self.comp.all_candidates();
+                    let top1_txt = all.first().map(|c| c.text.clone()).unwrap_or_default();
+                    let raw = self.comp.remaining_raw();
+                    if !top1_txt.is_empty() {
+                        Some((raw, top1_txt))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 if self.config.ai.collect_hard_examples && self.pending_hard_snapshot.is_none() {
                     let all = self.comp.all_candidates();
                     let top1 = all.first().map(|c| c.text.clone()).unwrap_or_default();
@@ -1990,23 +2226,13 @@ impl ZimeRuntime {
                     let ai_sug = self
                         .ai_suggestion
                         .as_ref()
-                        .filter(|(gid, _)| *gid == self.ai_generation_id)
-                        .map(|(_, c)| c.text.clone())
+                        .filter(|s| s.gen_id == self.ai_generation_id && !s.is_completion)
+                        .map(|s| s.candidate.text.clone())
                         .unwrap_or_default();
                     let ai_differs_from_top1 = !ai_sug.is_empty() && ai_sug != top1;
                     if core_idx > 0 || is_partial_cand || ai_differs_from_top1 {
-                        let cand_strs: Vec<String> =
-                            all.iter().take(50).map(|c| c.text.clone()).collect();
-                        let compressed = zime_core::compress_candidates(&cand_strs, 50);
-                        self.pending_hard_snapshot = Some(HardExampleSnapshot {
-                            page: self.context_mgr.page_excerpt_snapshot(),
-                            left: self.rolling_left.clone(),
-                            right: self.active_right_context.clone(),
-                            keys: self.comp.remaining_raw(),
-                            compressed_candidates: compressed,
-                            top1,
-                            ai_suggestion: ai_sug,
-                        });
+                        self.pending_hard_snapshot =
+                            Some(self.capture_hard_example_snapshot(Some(ai_sug)));
                     }
                 }
                 let ctx_snap = self.context_mgr.snapshot();
@@ -2037,7 +2263,24 @@ impl ZimeRuntime {
                         } else {
                             Some(self.rolling_left.as_str())
                         };
-                        self.user_store.record_commit_segments_with_emoji(
+                        if let Some((raw, top1_txt)) = rejected_top1 {
+                            if top1_txt != final_text {
+                                self.user_store
+                                    .demote_rejected_top1(&self.engine, &raw, &top1_txt);
+                            }
+                        }
+                        let top1_txt = self
+                    .comp
+                    .all_candidates()
+                    .first()
+                    .map(|c| c.text.clone())
+                    .unwrap_or_default();
+                let raw_code = self.comp.remaining_raw();
+                if !top1_txt.is_empty() && top1_txt != final_text {
+                    self.user_store
+                        .demote_rejected_top1(&self.engine, &raw_code, &top1_txt);
+                }
+                self.user_store.record_commit_segments_with_emoji(
                             &self.engine,
                             &segments,
                             left_opt,
@@ -2051,16 +2294,22 @@ impl ZimeRuntime {
                             if core_idx > 0 || from_partial_selection || ai_rejected {
                                 append_hard_example_jsonl(
                                     &self.app_root,
-                                    &snap.page,
-                                    &snap.left,
-                                    &snap.right,
-                                    &snap.keys,
-                                    &snap.compressed_candidates,
-                                    &snap.top1,
-                                    &snap.ai_suggestion,
-                                    &final_text,
-                                    core_idx,
-                                    from_partial_selection,
+                                    &HardExampleRecord {
+                                        page: &snap.page,
+                                        left: &snap.left,
+                                        right: &snap.right,
+                                        keys: &snap.keys,
+                                        compressed_candidates: &snap.compressed_candidates,
+                                        top1: &snap.top1,
+                                        ai_suggestion: &snap.ai_suggestion,
+                                        target: &final_text,
+                                        selected_rank: core_idx,
+                                        from_partial_selection,
+                                        commit_source: "normal",
+                                        ai_accepted: false,
+                                        ai_shown: snap.ai_shown,
+                                        ai_margin: snap.ai_margin,
+                                    },
                                 );
                             }
                         }
@@ -3199,6 +3448,7 @@ impl ZimeRuntime {
             },
             "context": {
                 "left_context": self.rolling_left,
+                "recent_committed": self.recent_committed_snapshot(),
                 "right_context": self.active_right_context,
                 "source_chars": ctx_chars,
                 "hotword_count": ctx_hot,
@@ -3606,6 +3856,224 @@ mod tests {
         assert!(rt.reload_emoji_mapper_if_changed());
         assert_eq!(rt.emoji_mapper.get("眼睛"), Some(&["👀".to_string()][..]));
         assert!(!rt.reload_emoji_mapper_if_changed());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_recent_committed_50_chars_survives_chat_enter() {
+        let mut rt = make_test_runtime();
+
+        // 1) Simulate committing sentence 1, then pressing idle Enter (sending a chat message)
+        rt.append_rolling_left("今天天气真不错");
+        assert_eq!(rt.rolling_left, "今天天气真不错");
+        assert_eq!(rt.effective_left_for_nlm(), "今天天气真不错");
+
+        let enter_out = rt.test_key(KeyCode::Enter, "\r", Modifiers::default(), true);
+        assert!(!enter_out.eaten);
+        // Immediate caret left is cleared for 3-gram, but cross-sentence AI context survives!
+        assert!(rt.rolling_left.is_empty());
+        assert_eq!(rt.recent_committed_snapshot(), "今天天气真不错 ");
+        assert_eq!(rt.effective_left_for_nlm(), "今天天气真不错 ");
+
+        // 2) Idle Backspace on an empty chat box must NOT delete previous sent messages
+        rt.test_key(KeyCode::Backspace, "", Modifiers::default(), true);
+        assert_eq!(rt.recent_committed_snapshot(), "今天天气真不错 ");
+
+        // 3) Commit sentence 2 -> merged seamlessly in effective_left_for_nlm()
+        rt.append_rolling_left("我们去公园吧");
+        assert_eq!(rt.rolling_left, "我们去公园吧");
+        assert_eq!(rt.effective_left_for_nlm(), "今天天气真不错 我们去公园吧");
+
+        // 4) Idle Backspace while editing current sentence pops both rolling_left and recent_committed
+        rt.test_key(KeyCode::Backspace, "", Modifiers::default(), true);
+        assert_eq!(rt.rolling_left, "我们去公园");
+        assert_eq!(rt.effective_left_for_nlm(), "今天天气真不错 我们去公园");
+
+        // 5) Long history is capped at exactly RECENT_COMMITTED_MAX_CHARS (50 chars)
+        let long_msg = "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未";
+        assert!(long_msg.chars().count() == 50);
+        rt.append_rolling_left(long_msg);
+        assert_eq!(rt.recent_committed_snapshot().chars().count(), RECENT_COMMITTED_MAX_CHARS);
+        assert_eq!(rt.effective_left_for_nlm(), long_msg);
+
+        // 6) Moving caret into an unrelated document paragraph via UIA/TSF uses surrounding text
+        rt.update_surrounding_context("关于Rust的所有权机制", "");
+        assert_eq!(rt.effective_left_for_nlm(), "关于Rust的所有权机制");
+    }
+
+    #[test]
+    fn test_ai_tab_commit_records_hard_example_when_top1_wrong() {
+        let mut rt = make_test_runtime();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zime_ai_tab_hard_example_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        rt.app_root = tmp_dir.clone();
+        rt.config.ai.collect_hard_examples = true;
+
+        // Seed cross-sentence chat context (sent via Enter)
+        rt.append_rolling_left("我在看英文字母");
+        rt.test_key(KeyCode::Enter, "\r", Modifiers::default(), true);
+
+        // Type pinyin `yk` so comp is active with top1 candidate
+        rt.process_key(KeyCode::Char('y'), "y", Modifiers::default());
+        rt.process_key(KeyCode::Char('k'), "k", Modifiers::default());
+        assert!(rt.is_composing());
+
+        let base_cand = rt
+            .comp
+            .all_candidates()
+            .first()
+            .expect("expected top1 candidate")
+            .clone();
+        let top1 = base_cand.text.clone();
+        let ai_text = if top1 == "银杏" { "应该" } else { "银杏" }.to_string();
+
+        // Inject a matching-generation AI suggestion that differs from top1
+        let mut ai_cand = base_cand;
+        ai_cand.text = ai_text.clone();
+        ai_cand.display_text = None;
+        if let Some(seg) = ai_cand.segments.first_mut() {
+            seg.text = ai_text.clone();
+        }
+        rt.ai_suggestion = Some(ActiveAiSuggestion {
+            gen_id: rt.ai_generation_id,
+            candidate: ai_cand,
+            is_completion: false,
+            shown: true,
+            margin: Some(1.8),
+        });
+
+        let out = rt.commit_ai_or_top1();
+        assert_eq!(out.commit.as_deref(), Some(ai_text.as_str()));
+
+        let jsonl_path = tmp_dir.join("data").join("hard_examples.jsonl");
+        let content = std::fs::read_to_string(&jsonl_path)
+            .expect("expected hard_examples.jsonl to be written on AI Tab accept");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let rec: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(rec["top1"].as_str(), Some(top1.as_str()));
+        assert_eq!(rec["ai_suggestion"].as_str(), Some(ai_text.as_str()));
+        assert_eq!(rec["target"].as_str(), Some(ai_text.as_str()));
+        assert_eq!(rec["commit_source"].as_str(), Some("ai_tab"));
+        assert_eq!(rec["ai_accepted"].as_bool(), Some(true));
+        assert_eq!(rec["left"].as_str(), Some("我在看英文字母 "));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_ai_single_key_completion_commit_skips_hard_example_and_code_pref() {
+        let mut rt = make_test_runtime();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zime_ai_1key_comp_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        rt.app_root = tmp_dir.clone();
+        rt.config.ai.collect_hard_examples = true;
+
+        rt.append_rolling_left("明天中午我们一起去");
+        rt.process_key(KeyCode::Char('y'), "y", Modifiers::default());
+        assert!(rt.is_composing());
+
+        let base_cand = rt
+            .comp
+            .all_candidates()
+            .first()
+            .expect("expected single-key top1")
+            .clone();
+        let mut comp_cand = base_cand;
+        comp_cand.text = "英文".to_string();
+        comp_cand.display_text = None;
+        if let Some(seg) = comp_cand.segments.first_mut() {
+            seg.raw = "y".to_string();
+            seg.text = "英文".to_string();
+        }
+        rt.ai_suggestion = Some(ActiveAiSuggestion {
+            gen_id: rt.ai_generation_id,
+            candidate: comp_cand,
+            is_completion: true,
+            shown: true,
+            margin: None,
+        });
+
+        let out = rt.commit_ai_or_top1();
+        assert_eq!(out.commit.as_deref(), Some("英文"));
+        assert!(rt.recent_committed_snapshot().ends_with("英文"));
+        // 1-key AI autocomplete must NOT pollute single-key code_prefs or hard_examples.jsonl
+        assert!(!rt.user_store.profile().code_prefs.contains_key("y"));
+        assert!(!tmp_dir.join("data").join("hard_examples.jsonl").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_suppressed_ai_shadow_mismatch_is_hidden_in_ui_and_recorded_as_hard_example() {
+        let mut rt = make_test_runtime();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zime_ai_shadow_hard_example_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        rt.app_root = tmp_dir.clone();
+        rt.config.ai.enabled = true;
+        rt.config.ai.collect_hard_examples = true;
+
+        rt.process_key(KeyCode::Char('y'), "y", Modifiers::default());
+        rt.process_key(KeyCode::Char('k'), "k", Modifiers::default());
+        assert!(rt.is_composing());
+
+        let base_cand = rt
+            .comp
+            .all_candidates()
+            .first()
+            .expect("expected top1 candidate")
+            .clone();
+        let top1 = base_cand.text.clone();
+        let wrong_ai = if top1 == "银杏" { "应该" } else { "银杏" }.to_string();
+        let mut ai_cand = base_cand;
+        ai_cand.text = wrong_ai.clone();
+        ai_cand.display_text = None;
+
+        // Deliver a threshold-suppressed shadow AI result (`should_show: false`)
+        rt.apply_nlm_async_result(NlmAsyncResult {
+            gen_id: rt.ai_generation_id,
+            raw_keys: rt.comp.remaining_raw(),
+            candidate: ai_cand,
+            latency_ms: 12,
+            is_completion: false,
+            should_show: false,
+            margin: Some(1.1),
+        });
+
+        // Must stay hidden in UI
+        assert_eq!(rt.view_state().ai_suggestion, None);
+
+        // Pressing Tab falls through to top1 (does NOT commit suppressed AI suggestion),
+        // yet STILL records the suppressed internal mismatch in hard_examples.jsonl!
+        let out = rt.commit_ai_or_top1();
+        assert_eq!(out.commit.as_deref(), Some(top1.as_str()));
+
+        let jsonl_path = tmp_dir.join("data").join("hard_examples.jsonl");
+        let content = std::fs::read_to_string(&jsonl_path)
+            .expect("expected hard_examples.jsonl to capture suppressed AI mismatch");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let rec: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(rec["top1"].as_str(), Some(top1.as_str()));
+        assert_eq!(rec["target"].as_str(), Some(top1.as_str()));
+        assert_eq!(rec["ai_suggestion"].as_str(), Some(wrong_ai.as_str()));
+        assert_eq!(rec["ai_shown"].as_bool(), Some(false));
+        assert_eq!(rec["ai_accepted"].as_bool(), Some(false));
+        assert_eq!(rec["commit_source"].as_str(), Some("normal"));
+        assert!((rec["ai_margin"].as_f64().unwrap() - 1.1).abs() < 1e-6);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

@@ -13,16 +13,16 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use zime_core::{
-    stable_hash_bytes, ByteBuffer, Candidate, ContextHint, ContextIndex, DecodeResources,
-    InputToken, NeuralDecodeCtx, NlmState, UserLexiconView, ZimeEngine, ZimeNeuralLM,
-    ZimeTokenizer,
+    pinyin::quanpin_initial_syllable_ids, stable_hash_bytes, ByteBuffer, Candidate, CandidateKind,
+    ChannelKind, ContextHint, ContextIndex, DecodeResources, InputToken, NeuralDecodeCtx, NlmState,
+    SegmentDetail, UserLexiconView, ZimeEngine, ZimeNeuralLM, ZimeTokenizer,
 };
 
-/// Background latest-only neural beam search request submitted on keystrokes (<0.01ms).
+/// Background latest-only neural rerank + beam search request submitted on keystrokes (<0.01ms).
 pub struct NlmAsyncJob {
     pub gen_id: u64,
     pub raw_keys: String,
@@ -34,6 +34,9 @@ pub struct NlmAsyncJob {
     pub left: String,
     pub right: String,
     pub coarse_top1: String,
+    /// Top full-span candidates already decoded by 3-gram `decode_lattice_full` (for fast
+    /// prefix-shared neural rescoring & hybrid fusion without losing digits/symbols/EN/words).
+    pub coarse_candidates: Vec<Candidate>,
     pub now_ts: u64,
 }
 
@@ -44,12 +47,25 @@ pub struct NlmAsyncResult {
     pub raw_keys: String,
     pub candidate: Candidate,
     pub latency_ms: u64,
+    /// True when this suggestion is a 1-key initial Chinese word/phrase autocomplete
+    /// (rather than a multi-key rerank/correction of coarse candidates).
+    pub is_completion: bool,
+    /// True when the suggestion cleared the UI confidence threshold and should be displayed as
+    /// `Tab ✦`; false when suppressed by the threshold (silent shadow result for hard-example logging).
+    pub should_show: bool,
+    /// Score margin `best_fused - coarse_top1_fused` for multi-key reranking (if available).
+    pub margin: Option<f64>,
 }
 
 /// Default relative path of the Phase 3 `.znlm` model in `zime-packs` (GitHub Release asset).
 pub const DEFAULT_NLM_MODEL_REL: &str = "models/zime_nlm_14m_int8.znlm";
 /// Default relative path of the Phase 3 16K tokenizer vocabulary in `zime-packs` (GitHub raw file).
 pub const DEFAULT_NLM_VOCAB_REL: &str = "vocab/zime_vocab_16k.json";
+/// Maximum `<PAGE>` tail characters fed into the Phase 3 Neural LM context cache.
+pub const NLM_PAGE_MAX_CHARS: usize = 64;
+/// Maximum `<L>` tail characters fed into the Phase 3 Neural LM context cache
+/// (covers ~50 recently committed characters across chat sentences).
+pub const NLM_LEFT_MAX_CHARS: usize = 50;
 
 /// Live status snapshot exposed to Settings UI (`/api/ai` and `/api/config`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -98,6 +114,7 @@ pub struct Phase3NlmEngine {
     mailbox: Mutex<Option<NlmAsyncJob>>,
     cv: Condvar,
     latest_gen: AtomicU64,
+    ready_flag: AtomicBool,
     callback: Mutex<Option<Arc<dyn Fn(NlmAsyncResult) + Send + Sync>>>,
 }
 
@@ -128,6 +145,7 @@ impl Phase3NlmEngine {
             mailbox: Mutex::new(None),
             cv: Condvar::new(),
             latest_gen: AtomicU64::new(0),
+            ready_flag: AtomicBool::new(false),
             callback: Mutex::new(None),
         });
         if settings.enabled {
@@ -185,26 +203,159 @@ impl Phase3NlmEngine {
                 continue;
             }
             let t0 = Instant::now();
+            if job.tokens.len() == 1 {
+                let completed = self.with_neural_ctx(&job.page, &job.left, true, |neural| {
+                    let nctx = neural?;
+                    predict_single_key_completion(nctx, &job)
+                });
+                let elapsed_ms = t0.elapsed().as_millis() as u64;
+                if self.latest_gen.load(Ordering::SeqCst) != job.gen_id {
+                    continue;
+                }
+                if let Some((cand, avg_lp, cont_lp)) = completed {
+                    log_line(
+                        "AI-COMPLETE",
+                        &format!(
+                            "key='{}' {}ms -> '{}' (avg_lp={:.2}, cont_lp={:.2})",
+                            job.raw_keys, elapsed_ms, cand.text, avg_lp, cont_lp
+                        ),
+                    );
+                    let cb = self.callback.lock().ok().and_then(|g| g.clone());
+                    if let Some(cb) = cb {
+                        cb(NlmAsyncResult {
+                            gen_id: job.gen_id,
+                            raw_keys: job.raw_keys,
+                            candidate: cand,
+                            latency_ms: elapsed_ms,
+                            is_completion: true,
+                            should_show: true,
+                            margin: None,
+                        });
+                    }
+                }
+                continue;
+            }
             let hint = ContextHint {
                 left_context: job.left.clone(),
                 right_context: job.right.clone(),
                 page_hotwords: Vec::new(),
                 page_text: String::new(),
             };
-            let cands = self.with_neural_ctx(&job.page, &job.left, job.tokens.len() >= 4, |neural| {
-                if neural.is_none() {
-                    return Vec::new();
-                }
-                let res = DecodeResources {
-                    user: Some(job.user_view.as_ref()),
-                    context: Some(job.ctx_snap.as_ref()),
-                    dict_packs: None,
-                    emoji: None,
-                    neural,
-                    now_ts: job.now_ts,
-                };
-                job.engine.decode_neural_beam_only(&job.tokens, &hint, &res)
-            });
+            let is_short = job.tokens.len() < 4;
+            let top1_is_abbr = job
+                .coarse_candidates
+                .first()
+                .map(|c| c.segments.iter().any(|s| s.is_abbr))
+                .unwrap_or(false);
+            let (cands, coarse_top1_fused) = self.with_neural_ctx(
+                &job.page,
+                &job.left,
+                job.tokens.len() >= 2,
+                |neural| {
+                    let Some(nctx) = neural else {
+                        return (Vec::new(), f64::NEG_INFINITY);
+                    };
+                    let mut pool: Vec<(Candidate, Option<f64>)> = Vec::with_capacity(16);
+                    let mut seen: std::collections::HashSet<String> =
+                        std::collections::HashSet::with_capacity(16);
+                    let max_coarse = if is_short { 8 } else { 12 };
+                    for c in job.coarse_candidates.iter().take(max_coarse) {
+                        if !c.text.is_empty() && seen.insert(c.text.clone()) {
+                            pool.push((c.clone(), Some(c.score)));
+                        }
+                    }
+                    // When the displayed candidate bar pruned redundant long-sentence full
+                    // candidates (n >= 6), expand Top-8 3-gram full candidates on this background
+                    // thread (~1ms) so NLM rescoring never loses recall.
+                    if !is_short && pool.len() < 6 {
+                        let res_3g = DecodeResources {
+                            user: Some(job.user_view.as_ref()),
+                            context: Some(job.ctx_snap.as_ref()),
+                            dict_packs: None,
+                            emoji: None,
+                            neural: None,
+                            now_ts: job.now_ts,
+                        };
+                        let extra_3g =
+                            job.engine
+                                .decode_tokens_with_context(&job.tokens, 8, &hint, &res_3g);
+                        for ec in extra_3g {
+                            if pool.len() >= 10 {
+                                break;
+                            }
+                            if !ec.text.is_empty() && seen.insert(ec.text.clone()) {
+                                pool.push((ec.clone(), Some(ec.score)));
+                            }
+                        }
+                    }
+                    // For 2-5 char phrases (4..=10 keys), complement 3-gram Top-12 with
+                    // span-bucketed neural lattice beam candidates to rescue OOV/cross-word paths.
+                    // For longer sentences (>10 keys), pure prefix-shared rescoring of 3-gram
+                    // Top-12 avoids 250ms+ beam expansion while keeping high accuracy (~20-35ms).
+                    if !is_short && job.tokens.len() <= 10 {
+                        let res = DecodeResources {
+                            user: Some(job.user_view.as_ref()),
+                            context: Some(job.ctx_snap.as_ref()),
+                            dict_packs: None,
+                            emoji: None,
+                            neural: Some(nctx),
+                            now_ts: job.now_ts,
+                        };
+                        let beam_cands =
+                            job.engine.decode_neural_beam_only(&job.tokens, &hint, &res);
+                        let mut added_beam = 0usize;
+                        for bc in beam_cands {
+                            if added_beam >= 3 {
+                                break;
+                            }
+                            if !bc.text.is_empty() && seen.insert(bc.text.clone()) {
+                                pool.push((bc, None));
+                                added_beam += 1;
+                            }
+                        }
+                    }
+                    if pool.is_empty() || self.latest_gen.load(Ordering::SeqCst) != job.gen_id {
+                        return (Vec::new(), f64::NEG_INFINITY);
+                    }
+                    let best_coarse = job
+                        .coarse_candidates
+                        .first()
+                        .map(|c| c.score)
+                        .unwrap_or(0.0);
+                    let seqs: Vec<Vec<u32>> = pool
+                        .iter()
+                        .map(|(c, _)| nctx.tokenizer.encode(&c.text, false))
+                        .collect();
+                    let nlm_lps = nctx.model.score_sequences_shared_prefix(
+                        nctx.base_state,
+                        nctx.base_h,
+                        &seqs,
+                    );
+                    let w_coarse: f32 = if is_short { 0.60 } else { 0.35 };
+                    let mut scored: Vec<Candidate> = Vec::with_capacity(pool.len());
+                    let mut top1_fused = f64::NEG_INFINITY;
+                    for ((mut cand, coarse_opt), lp) in pool.into_iter().zip(nlm_lps.into_iter()) {
+                        let fused = match coarse_opt {
+                            Some(cs) => {
+                                let delta = (cs - best_coarse).clamp(-20.0, 0.0) as f32;
+                                (lp + w_coarse * delta) as f64
+                            }
+                            None => (lp - 2.4) as f64,
+                        };
+                        if cand.text == job.coarse_top1 && fused > top1_fused {
+                            top1_fused = fused;
+                        }
+                        cand.score = fused;
+                        scored.push(cand);
+                    }
+                    scored.sort_by(|a, b| {
+                        b.score
+                            .partial_cmp(&a.score)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    (scored, top1_fused)
+                },
+            );
             let elapsed_ms = t0.elapsed().as_millis() as u64;
             if self.latest_gen.load(Ordering::SeqCst) != job.gen_id {
                 continue;
@@ -214,6 +365,21 @@ impl Phase3NlmEngine {
             }
             self.log_beam_result(&job.raw_keys, &job.page, &cands, job.tokens.len());
             if let Some(best) = cands.into_iter().next() {
+                let min_margin = if is_short {
+                    if top1_is_abbr {
+                        2.8
+                    } else {
+                        2.2
+                    }
+                } else {
+                    0.75
+                };
+                let margin_opt = if coarse_top1_fused.is_finite() {
+                    Some(best.score - coarse_top1_fused)
+                } else {
+                    None
+                };
+                let beats_margin = margin_opt.map(|m| m >= min_margin).unwrap_or(true);
                 if !best.text.is_empty() && best.text != job.coarse_top1 {
                     let cb = self.callback.lock().ok().and_then(|g| g.clone());
                     if let Some(cb) = cb {
@@ -222,6 +388,9 @@ impl Phase3NlmEngine {
                             raw_keys: job.raw_keys,
                             candidate: best,
                             latency_ms: elapsed_ms,
+                            is_completion: false,
+                            should_show: beats_margin,
+                            margin: margin_opt,
                         });
                     }
                 }
@@ -265,6 +434,7 @@ impl Phase3NlmEngine {
             st.status.ready = false;
             st.status.running = false;
             st.status.last_error.clear();
+            self.ready_flag.store(false, Ordering::Release);
             return;
         }
 
@@ -273,6 +443,7 @@ impl Phase3NlmEngine {
             st.ctx_cache = None;
             st.status.ready = false;
             st.status.running = false;
+            self.ready_flag.store(false, Ordering::Release);
             st.status.last_error = if st.status.resolved_model.is_empty() {
                 "未下载本地 .znlm 神经语言模型，请点击「从 GitHub 下载模型」".into()
             } else {
@@ -288,6 +459,7 @@ impl Phase3NlmEngine {
                     st.status.ready = true;
                     st.status.running = true;
                     st.status.last_error.clear();
+                    self.ready_flag.store(true, Ordering::Release);
                     return;
                 }
             }
@@ -313,6 +485,7 @@ impl Phase3NlmEngine {
                 st.status.last_error.clear();
                 st.loaded = Some(loaded);
                 st.ctx_cache = None;
+                self.ready_flag.store(true, Ordering::Release);
             }
             Err(e) => {
                 log_line("AI", &format!("Failed to load ZimeNeuralLM: {}", e));
@@ -321,15 +494,16 @@ impl Phase3NlmEngine {
                 st.status.ready = false;
                 st.status.running = false;
                 st.status.last_error = e;
+                self.ready_flag.store(false, Ordering::Release);
             }
         }
     }
 
+    /// Lock-free readiness check so the foreground typing thread NEVER blocks on background
+    /// NLM inference (`inner` mutex).
+    #[inline]
     pub fn is_ready(&self) -> bool {
-        self.inner
-            .lock()
-            .map(|st| st.settings.enabled && st.loaded.is_some())
-            .unwrap_or(false)
+        self.ready_flag.load(Ordering::Acquire)
     }
 
     pub fn status_snapshot(&self) -> Phase3AiStatus {
@@ -373,16 +547,20 @@ impl Phase3NlmEngine {
         }
 
         let t0 = Instant::now();
-        // Compact <PAGE> (latest 64 chars) + <L> (latest 32 chars) for fast prefix-cached state
+        // Compact <PAGE> (latest 64 chars) + <L> (latest 50 chars) for fast prefix-cached state
         let page_chars: Vec<char> = page.chars().collect();
-        let page_short: String = if page_chars.len() > 64 {
-            page_chars[page_chars.len() - 64..].iter().collect()
+        let page_short: String = if page_chars.len() > NLM_PAGE_MAX_CHARS {
+            page_chars[page_chars.len() - NLM_PAGE_MAX_CHARS..]
+                .iter()
+                .collect()
         } else {
             page.to_string()
         };
         let left_chars: Vec<char> = left.chars().collect();
-        let left_short: String = if left_chars.len() > 32 {
-            left_chars[left_chars.len() - 32..].iter().collect()
+        let left_short: String = if left_chars.len() > NLM_LEFT_MAX_CHARS {
+            left_chars[left_chars.len() - NLM_LEFT_MAX_CHARS..]
+                .iter()
+                .collect()
         } else {
             left.to_string()
         };
@@ -440,9 +618,9 @@ impl Phase3NlmEngine {
         out
     }
 
-    /// Log the neural lattice beam search result for observability in `zime.log`.
+    /// Log the neural hybrid rerank + beam search result for observability in `zime.log`.
     pub fn log_beam_result(&self, raw_keys: &str, page: &str, cands: &[Candidate], rem_len: usize) {
-        if raw_keys.chars().count() < 4 || !self.is_ready() {
+        if raw_keys.chars().count() < 2 || !self.is_ready() {
             return;
         }
         let latency = self
@@ -499,16 +677,20 @@ impl Phase3NlmEngine {
         let loaded = st.loaded.as_ref()?;
 
         let t0 = Instant::now();
-        // Compact <PAGE> (latest 64 chars) + <L> (latest 32 chars) for fast prefix-cached state
+        // Compact <PAGE> (latest 64 chars) + <L> (latest 50 chars) for fast prefix-cached state
         let page_chars: Vec<char> = page.chars().collect();
-        let page_short: String = if page_chars.len() > 64 {
-            page_chars[page_chars.len() - 64..].iter().collect()
+        let page_short: String = if page_chars.len() > NLM_PAGE_MAX_CHARS {
+            page_chars[page_chars.len() - NLM_PAGE_MAX_CHARS..]
+                .iter()
+                .collect()
         } else {
             page.to_string()
         };
         let left_chars: Vec<char> = left.chars().collect();
-        let left_short: String = if left_chars.len() > 32 {
-            left_chars[left_chars.len() - 32..].iter().collect()
+        let left_short: String = if left_chars.len() > NLM_LEFT_MAX_CHARS {
+            left_chars[left_chars.len() - NLM_LEFT_MAX_CHARS..]
+                .iter()
+                .collect()
         } else {
             left.to_string()
         };
@@ -608,6 +790,217 @@ impl Phase3NlmEngine {
 
         Some(order.into_iter().map(|(i, _, _)| i).collect())
     }
+}
+
+fn top_k_zh_chars(
+    log_probs: &[f32],
+    tokenizer: &ZimeTokenizer,
+    k: usize,
+    min_lp: f32,
+) -> Vec<(u32, String, f32)> {
+    let (zh_start, zh_end) = tokenizer.zh_char_id_range();
+    let start = zh_start as usize;
+    let end = (zh_end as usize).min(log_probs.len());
+    let mut best: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
+    for idx in start..end {
+        let lp = log_probs[idx];
+        if lp < min_lp {
+            continue;
+        }
+        if best.len() < k || lp > best.last().map(|x| x.1).unwrap_or(f32::NEG_INFINITY) {
+            best.push((idx as u32, lp));
+            best.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            if best.len() > k {
+                best.truncate(k);
+            }
+        }
+    }
+    best.into_iter()
+        .filter_map(|(tid, lp)| {
+            let s = tokenizer.token_str(tid)?;
+            if s.chars().count() == 1 {
+                Some((tid, s.to_string(), lp))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// 1-key initial Chinese word/phrase autocomplete powered by the cached `<PAGE> + <L>` NLM state.
+///
+/// Only runs when context (`<L>` or `<PAGE>`) is non-empty and the user typed a single lowercase
+/// ASCII letter. Every multi-char suggestion is verified against `Lexicon` so it never hallucinates
+/// broken fragments, and gated by strict per-char & continuation confidence thresholds.
+fn predict_single_key_completion(
+    nctx: NeuralDecodeCtx<'_>,
+    job: &NlmAsyncJob,
+) -> Option<(Candidate, f32, f32)> {
+    if job.left.trim().is_empty() && job.page.trim().is_empty() {
+        return None;
+    }
+    let mut chars = job.raw_keys.chars();
+    let key = chars.next()?;
+    if chars.next().is_some() || !key.is_ascii_lowercase() {
+        return None;
+    }
+
+    let cfg = job.engine.config();
+    let use_sp = cfg.channels.shuangpin.enabled && job.engine.sp_decoder().is_active();
+    let legal_syls: &[u16] = if use_sp {
+        job.engine.sp_decoder().initial_key_syllable_ids(key)
+    } else if cfg.channels.quanpin.enabled || cfg.channels.jianpin.enabled {
+        quanpin_initial_syllable_ids(key)
+    } else {
+        return None;
+    };
+    if legal_syls.is_empty() {
+        return None;
+    }
+
+    let lex = job.engine.lexicon();
+    let trie = lex.primary_trie();
+    let lp0 = nctx.model.all_log_probs(nctx.base_h);
+
+    // Step 1: pick Top-4 highest-probability legal first characters matching `key` (~0.2 ms)
+    let mut seen_tid: std::collections::HashSet<u32> = std::collections::HashSet::with_capacity(64);
+    let mut first_chars: Vec<(u32, String, f32)> = Vec::with_capacity(32);
+    for &syl_id in legal_syls {
+        let Some(node1) = trie.child_of(0, syl_id) else {
+            continue;
+        };
+        let n = trie.word_count(node1);
+        for i in 0..n {
+            let w = trie.word_at(node1, i).word;
+            if w.chars().count() != 1 {
+                continue;
+            }
+            let Some(tid) = nctx.tokenizer.token_id(w) else {
+                continue;
+            };
+            if !seen_tid.insert(tid) {
+                continue;
+            }
+            let lp = lp0.get(tid as usize).copied().unwrap_or(f32::NEG_INFINITY);
+            if lp >= -4.2 {
+                first_chars.push((tid, w.to_string(), lp));
+            }
+        }
+    }
+    if first_chars.is_empty() {
+        return None;
+    }
+    first_chars.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+    first_chars.truncate(4);
+
+    // Step 2: lexicon-verified 2..4 char continuation from Top-4 first chars (~6-10 ms)
+    struct CompletionCand {
+        text: String,
+        score: f32,
+        avg_lp: f32,
+        cont_lp: f32,
+    }
+    let mut best: Option<CompletionCand> = None;
+    let mut consider = |text: String, total_lp: f32, len: usize, cont_lp: f32| {
+        let avg_lp = total_lp / (len as f32);
+        let len_bonus = if len >= 3 && cont_lp >= -1.2 { 0.15 } else { 0.0 };
+        let rank_score = avg_lp + len_bonus;
+        let replace = best
+            .as_ref()
+            .map(|b| rank_score > b.score)
+            .unwrap_or(true);
+        if replace {
+            best = Some(CompletionCand {
+                text,
+                score: rank_score,
+                avg_lp,
+                cont_lp,
+            });
+        }
+    };
+
+    for (tid1, c1, lp_c1) in first_chars {
+        let mut st1 = nctx.base_state.clone();
+        let h1 = nctx.model.step_hidden(tid1, &mut st1);
+        let lp1 = nctx.model.all_log_probs(&h1);
+        let second_chars = top_k_zh_chars(&lp1, nctx.tokenizer, 6, -3.2);
+
+        for (idx2, (tid2, c2, lp_c2)) in second_chars.into_iter().enumerate() {
+            let w2 = format!("{}{}", c1, c2);
+            if lex.contains_zh_word(&w2) {
+                consider(w2.clone(), lp_c1 + lp_c2, 2, lp_c2);
+            }
+            // Explore 3..4 char continuations only for the top-2 most probable 2-char prefixes
+            if idx2 < 2 && lp_c2 >= -2.4 {
+                let mut st2 = st1.clone();
+                let h2 = nctx.model.step_hidden(tid2, &mut st2);
+                let lp2 = nctx.model.all_log_probs(&h2);
+                let third_chars = top_k_zh_chars(&lp2, nctx.tokenizer, 3, -2.5);
+                for (idx3, (tid3, c3, lp_c3)) in third_chars.into_iter().enumerate() {
+                    let w3 = format!("{}{}", w2, c3);
+                    if lex.contains_zh_word(&w3) {
+                        consider(w3.clone(), lp_c1 + lp_c2 + lp_c3, 3, (lp_c2 + lp_c3) * 0.5);
+                    }
+                    if idx3 == 0 && lp_c3 >= -1.8 {
+                        let mut st3 = st2.clone();
+                        let h3 = nctx.model.step_hidden(tid3, &mut st3);
+                        let lp3 = nctx.model.all_log_probs(&h3);
+                        for (_, c4, lp_c4) in top_k_zh_chars(&lp3, nctx.tokenizer, 2, -1.5) {
+                            let w4 = format!("{}{}", w3, c4);
+                            if lex.contains_zh_word(&w4) {
+                                consider(
+                                    w4,
+                                    lp_c1 + lp_c2 + lp_c3 + lp_c4,
+                                    4,
+                                    (lp_c2 + lp_c3 + lp_c4) / 3.0,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let winner = best?;
+    // High-confidence gate: require strong per-char probability AND strong continuation probability
+    if winner.avg_lp < -2.1 || winner.cont_lp < -1.6 || winner.text == job.coarse_top1 {
+        return None;
+    }
+
+    let channel = if use_sp {
+        ChannelKind::Shuangpin
+    } else {
+        ChannelKind::Quanpin
+    };
+    let cand = Candidate {
+        text: winner.text.clone(),
+        display_text: None,
+        score: winner.avg_lp as f64,
+        eos_lm_score: 0.0,
+        consumed_len: 1,
+        kind: CandidateKind::Full,
+        segments: vec![SegmentDetail {
+            raw: job.raw_keys.clone(),
+            raw_parts: vec![job.raw_keys.clone()],
+            text: winner.text,
+            display_text: None,
+            channel,
+            syl_ids: Vec::new(),
+            lm_score: winner.avg_lp as f64,
+            char_lm_score: winner.avg_lp as f64,
+            user_score: 0.0,
+            ctx_score: 0.0,
+            pack_score: 0.0,
+            typo_score: 0.0,
+            is_typo: false,
+            is_abbr: true,
+            lex_score: 0.0,
+            channel_score: 0.0,
+            switch_score: 0.0,
+        }],
+    };
+    Some((cand, winner.avg_lp, winner.cont_lp))
 }
 
 fn load_nlm_pair(model_path: &Path, vocab_path: &Path) -> Result<LoadedNlm, String> {
@@ -728,20 +1121,31 @@ pub fn anonymize_text(input: &str) -> String {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn append_hard_example_jsonl(
-    app_root: &Path,
-    page: &str,
-    left: &str,
-    right: &str,
-    keys: &str,
-    compressed_candidates: &str,
-    top1: &str,
-    ai_suggestion: &str,
-    target: &str,
-    selected_rank: usize,
-    from_partial_selection: bool,
-) {
+/// Structured opt-in local hard-example record persisted to `data/hard_examples.jsonl`.
+#[derive(Debug, Clone, Copy)]
+pub struct HardExampleRecord<'a> {
+    pub page: &'a str,
+    pub left: &'a str,
+    pub right: &'a str,
+    pub keys: &'a str,
+    pub compressed_candidates: &'a str,
+    pub top1: &'a str,
+    pub ai_suggestion: &'a str,
+    pub target: &'a str,
+    pub selected_rank: usize,
+    pub from_partial_selection: bool,
+    /// Commit origin: `"normal"` (candidate bar selection) or `"ai_tab"` (Tab accepted AI suggestion).
+    pub commit_source: &'a str,
+    /// True when the user explicitly accepted the AI suggestion over an incorrect top-1 candidate.
+    pub ai_accepted: bool,
+    /// True when `ai_suggestion` cleared the confidence threshold and was displayed as `Tab ✦`;
+    /// false when it was suppressed by the threshold (shadow mismatch / missed rescue).
+    pub ai_shown: bool,
+    /// Fused score margin `best_fused - coarse_top1_fused` when available.
+    pub ai_margin: Option<f64>,
+}
+
+pub fn append_hard_example_jsonl(app_root: &Path, entry: &HardExampleRecord<'_>) {
     let dir = app_root.join("data");
     if fs::create_dir_all(&dir).is_err() {
         return;
@@ -753,16 +1157,20 @@ pub fn append_hard_example_jsonl(
         .unwrap_or(0);
     let rec = serde_json::json!({
         "ts": ts,
-        "page": anonymize_text(page),
-        "left": anonymize_text(left),
-        "right": anonymize_text(right),
-        "keys": keys,
-        "compressed_candidates": compressed_candidates,
-        "top1": top1,
-        "ai_suggestion": ai_suggestion,
-        "target": target,
-        "selected_rank": selected_rank,
-        "from_partial_selection": from_partial_selection,
+        "page": anonymize_text(entry.page),
+        "left": anonymize_text(entry.left),
+        "right": anonymize_text(entry.right),
+        "keys": entry.keys,
+        "compressed_candidates": entry.compressed_candidates,
+        "top1": entry.top1,
+        "ai_suggestion": entry.ai_suggestion,
+        "target": entry.target,
+        "selected_rank": entry.selected_rank,
+        "from_partial_selection": entry.from_partial_selection,
+        "commit_source": entry.commit_source,
+        "ai_accepted": entry.ai_accepted,
+        "ai_shown": entry.ai_shown,
+        "ai_margin": entry.ai_margin,
     });
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{}", rec);

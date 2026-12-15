@@ -454,7 +454,7 @@ input[type="range"] { accent-color: var(--accent); cursor: pointer; }
         <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
           <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;cursor:pointer">
             <input type="checkbox" id="chkPhase3CollectHard" onchange="savePhase3Ai()" />
-            本地脱敏难例收集（翻页选词时写入 <code>data/hard_examples.jsonl</code>，默认关闭）
+            本地脱敏难例收集（翻页选词或 Tab 采纳 AI 建议纠偏时写入 <code>data/hard_examples.jsonl</code>，默认关闭）
           </label>
           <div style="display:flex;gap:8px">
             <button class="btn btn-sm" onclick="refreshPhase3Ai()">刷新状态</button>

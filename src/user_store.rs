@@ -320,6 +320,23 @@ impl UserProfileManager {
         );
     }
 
+    /// Demote a rejected top-1 candidate (e.g. an accidentally committed OOV phrase in `zh_words`
+    /// or stale `code_prefs`) when the user explicitly selects a different candidate for `raw_code`.
+    pub fn demote_rejected_top1(
+        &mut self,
+        engine: &ZimeEngine,
+        raw_code: &str,
+        rejected_word: &str,
+    ) {
+        let now_ts = self.effective_now_ts();
+        if self
+            .profile
+            .demote_rejected_top1(raw_code, rejected_word, now_ts)
+        {
+            self.rebuild_view(engine.lexicon());
+        }
+    }
+
     pub fn record_commit_segments_at(
         &mut self,
         engine: &ZimeEngine,
