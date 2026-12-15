@@ -75,6 +75,11 @@ pub struct InputSettings {
     /// `punctuation_mode`).
     #[serde(default)]
     pub numpad_decimal_always_english: bool,
+    /// When enabled, pressing `.` immediately after an ASCII digit (`0`-`9`) outputs an English
+    /// ASCII dot `.` even in Chinese punctuation mode (for decimals, version numbers, IP addresses,
+    /// numbered lists like `1.`). Default: `true`.
+    #[serde(default = "default_true")]
+    pub period_after_digit_english: bool,
     /// Simplified vs Traditional Chinese output.
     #[serde(default)]
     pub script_mode: ScriptMode,
@@ -93,6 +98,7 @@ impl Default for InputSettings {
         Self {
             punctuation_mode: PunctuationMode::Chinese,
             numpad_decimal_always_english: false,
+            period_after_digit_english: true,
             script_mode: ScriptMode::Simplified,
             inline_setting_candidates: true,
             shortcuts: ShortcutSettings::default(),

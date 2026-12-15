@@ -7,10 +7,10 @@ use std::io::{BufWriter, Read, Write};
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 #[cfg(windows)]
@@ -1074,17 +1074,53 @@ fn detect_winhttp_proxy() -> Option<String> {
     }
 }
 
+const MAX_CONCURRENT_DOWNLOADS: usize = 2;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DownloadProgress {
+    pub id: String,
     pub key: String,
-    pub status: String, // "downloading" | "done" | "error"
+    pub title: String,
+    pub file_name: String,
+    pub url: String,
+    pub mirror_label: String,
+    /// `"queued"` | `"downloading"` | `"applying"` | `"done"` | `"error"` | `"cancelled"`
+    pub status: String,
     pub bytes_downloaded: u64,
     pub total_bytes: Option<u64>,
+    pub speed_bps: f64,
+    pub peak_speed_bps: f64,
+    pub eta_seconds: Option<f64>,
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub started_ms: u64,
+    pub finished_ms: Option<u64>,
     pub message: String,
     pub updated_ms: u64,
 }
 
-static DOWNLOAD_PROGRESS: OnceLock<Mutex<HashMap<String, DownloadProgress>>> = OnceLock::new();
+#[derive(Debug, Clone, Serialize)]
+pub struct DownloadSummary {
+    pub active_count: usize,
+    pub queued_count: usize,
+    pub applying_count: usize,
+    pub done_count: usize,
+    pub error_count: usize,
+    pub cancelled_count: usize,
+    pub total_speed_bps: f64,
+    pub total_bytes_downloaded: u64,
+    pub total_bytes_expected: Option<u64>,
+    pub overall_pct: Option<f64>,
+    pub eta_seconds: Option<f64>,
+}
+
+struct DownloadRegistry {
+    tasks: HashMap<String, DownloadProgress>,
+    cancel_flags: HashMap<String, Arc<AtomicBool>>,
+    active_slots: usize,
+}
+
+static DOWNLOAD_REGISTRY: OnceLock<(Mutex<DownloadRegistry>, Condvar)> = OnceLock::new();
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 static LAST_PROGRESS_PUSH_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -1095,85 +1131,554 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn progress_map() -> &'static Mutex<HashMap<String, DownloadProgress>> {
-    DOWNLOAD_PROGRESS.get_or_init(|| Mutex::new(HashMap::new()))
+fn dl_registry() -> &'static (Mutex<DownloadRegistry>, Condvar) {
+    DOWNLOAD_REGISTRY.get_or_init(|| {
+        (
+            Mutex::new(DownloadRegistry {
+                tasks: HashMap::new(),
+                cancel_flags: HashMap::new(),
+                active_slots: 0,
+            }),
+            Condvar::new(),
+        )
+    })
 }
 
-fn try_begin_download_progress(map_key: &str, display_key: &str) -> Result<(), String> {
-    let mut map = progress_map()
-        .lock()
-        .map_err(|_| "下载状态锁异常".to_string())?;
+fn publish_progress_event(force: bool) {
     let now = now_unix_ms();
-    if let Some(existing) = map.get(map_key) {
-        if existing.status == "downloading" && now.saturating_sub(existing.updated_ms) < 180_000 {
-            return Err("该资源正在下载中，请等待当前任务完成".to_string());
+    if force {
+        LAST_PROGRESS_PUSH_MS.store(now, Ordering::Relaxed);
+        events::publish(BusEvent::DownloadProgress);
+        return;
+    }
+    let prev = LAST_PROGRESS_PUSH_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) >= 90
+        && LAST_PROGRESS_PUSH_MS
+            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        events::publish(BusEvent::DownloadProgress);
+    }
+}
+
+fn infer_mirror_label(url: &str) -> String {
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("cdn.jsdelivr.net") {
+        return "jsDelivr CDN".to_string();
+    }
+    if lower.starts_with("https://raw.githubusercontent.com/")
+        || lower.starts_with("https://github.com/")
+    {
+        return "GitHub 官方源".to_string();
+    }
+    let m = get_mirror_config();
+    match m.preset.as_str() {
+        "proxy" => "GitHub 代理镜像".to_string(),
+        "custom" => "自定义镜像源".to_string(),
+        "jsdelivr" => "jsDelivr / 自定义源".to_string(),
+        _ => "远端镜像".to_string(),
+    }
+}
+
+pub fn friendly_title_for_rel(rel_path: &str) -> String {
+    let norm = rel_path.replace('\\', "/");
+    let clean = norm.trim_start_matches('/');
+    if clean == "manifest.json" {
+        return "云端资源目录清单".to_string();
+    }
+    if clean.ends_with("zime_vocab_16k.json") {
+        return "端侧神经模型词表 (16K)".to_string();
+    }
+    let file_name = clean.rsplit('/').next().unwrap_or(clean);
+    let stem = file_name
+        .strip_suffix(".dict.yaml")
+        .or_else(|| file_name.strip_suffix(".yaml"))
+        .or_else(|| file_name.strip_suffix(".yml"))
+        .or_else(|| file_name.strip_suffix(".tsv"))
+        .or_else(|| file_name.strip_suffix(".bin"))
+        .or_else(|| file_name.strip_suffix(".znlm"))
+        .or_else(|| file_name.strip_suffix(".json"))
+        .or_else(|| file_name.strip_suffix(".txt"))
+        .unwrap_or(file_name);
+
+    // Match KNOWN_PACK_META by exact id or with `.dict` suffix / `zime_` prefix
+    if let Some(m) = KNOWN_PACK_META.iter().find(|m| {
+        m.id == stem
+            || m.id == format!("{}.dict", stem)
+            || m.id == format!("zime_{}", stem)
+            || m.id.strip_prefix("zime_") == Some(stem)
+    }) {
+        return m.title.to_string();
+    }
+    match clean {
+        "shuangpin/xiaohe.json" => "小鹤双拼方案".to_string(),
+        "shuangpin/ziranma.json" => "自然码双拼方案".to_string(),
+        "shuangpin/microsoft.json" => "微软双拼方案".to_string(),
+        "shuangpin/sougou.json" => "搜狗双拼方案".to_string(),
+        "shuangpin/abc.json" => "智能ABC 双拼方案".to_string(),
+        "mappings/numbers/default_qwerty_top.json" => "顶行数字映射 (qwertyuiop)".to_string(),
+        "mappings/numbers/home_row.json" => "主行数字映射 (asdfghjkl;)".to_string(),
+        "mappings/symbols/default_symbols.json" => "默认 55 符号全集映射".to_string(),
+        "mappings/symbols/minimal_zh.json" => "精简中文标点映射".to_string(),
+        "mappings/symbols/programming.json" => "编程开发高频符号映射".to_string(),
+        "mappings/symbols/baidu_symbols.json" => "百度输入法符号映射".to_string(),
+        "mappings/symbols/sougou_symbols.json" => "搜狗输入法符号映射".to_string(),
+        "mappings/symbols/google_symbols.json" => "谷歌输入法符号映射".to_string(),
+        "layouts/mobile_qwerty.json" => "手机 26 键空间布局".to_string(),
+        "layouts/qwerty_staggered.json" => "PC 错排键盘布局".to_string(),
+        "layouts/t9_numpad.json" => "T9 九键小键盘布局".to_string(),
+        _ => file_name.to_string(),
+    }
+}
+
+fn manifest_size_hint(packs_root: &Path, rel_path: &str) -> Option<u64> {
+    let manifest_path = packs_root.join("manifest.json");
+    let txt = fs::read_to_string(manifest_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&txt).ok()?;
+    let clean = rel_path.replace('\\', "/");
+    let target = clean.trim_start_matches('/');
+
+    fn find_in_value(v: &serde_json::Value, target: &str) -> Option<u64> {
+        match v {
+            serde_json::Value::Object(map) => {
+                if let Some(p) = map.get("path").and_then(|x| x.as_str()) {
+                    if p.replace('\\', "/").trim_start_matches('/').eq_ignore_ascii_case(target) {
+                        if let Some(sz) = map.get("size_bytes").and_then(|x| x.as_u64()) {
+                            if sz > 0 {
+                                return Some(sz);
+                            }
+                        }
+                    }
+                }
+                for child in map.values() {
+                    if let Some(found) = find_in_value(child, target) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    if let Some(found) = find_in_value(item, target) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            _ => None,
         }
     }
-    map.insert(
+
+    find_in_value(&val, target)
+}
+
+struct DownloadSlotGuard {
+    held: bool,
+}
+
+impl DownloadSlotGuard {
+    fn acquire(cancel: &Arc<AtomicBool>) -> Result<Self, String> {
+        let (lock, cvar) = dl_registry();
+        let mut reg = lock.lock().map_err(|_| "下载队列锁异常".to_string())?;
+        while reg.active_slots >= MAX_CONCURRENT_DOWNLOADS {
+            if cancel.load(Ordering::Acquire) {
+                return Err("下载已取消".to_string());
+            }
+            let (guard, _) = cvar
+                .wait_timeout(reg, Duration::from_millis(120))
+                .map_err(|_| "下载队列等待异常".to_string())?;
+            reg = guard;
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err("下载已取消".to_string());
+        }
+        reg.active_slots += 1;
+        Ok(Self { held: true })
+    }
+}
+
+impl Drop for DownloadSlotGuard {
+    fn drop(&mut self) {
+        if self.held {
+            let (lock, cvar) = dl_registry();
+            if let Ok(mut reg) = lock.lock() {
+                reg.active_slots = reg.active_slots.saturating_sub(1);
+                cvar.notify_all();
+            }
+        }
+    }
+}
+
+fn try_enqueue_download(
+    map_key: &str,
+    display_key: &str,
+    url: &str,
+    total_hint: Option<u64>,
+) -> Result<Arc<AtomicBool>, String> {
+    let (lock, _) = dl_registry();
+    let mut reg = lock.lock().map_err(|_| "下载状态锁异常".to_string())?;
+    let now = now_unix_ms();
+    if let Some(existing) = reg.tasks.get(map_key) {
+        if (existing.status == "downloading" || existing.status == "queued" || existing.status == "applying")
+            && now.saturating_sub(existing.updated_ms) < 180_000
+        {
+            return Err("该资源正在下载或排队中，请等待当前任务完成".to_string());
+        }
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let file_name = display_key
+        .replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .unwrap_or(display_key)
+        .to_string();
+    let initial_status = if reg.active_slots >= MAX_CONCURRENT_DOWNLOADS {
+        "queued"
+    } else {
+        "downloading"
+    };
+    let initial_msg = if initial_status == "queued" {
+        "排队等待下载槽位...".to_string()
+    } else {
+        "正在连接服务器...".to_string()
+    };
+    reg.tasks.insert(
         map_key.to_string(),
         DownloadProgress {
+            id: map_key.to_string(),
             key: display_key.to_string(),
-            status: "downloading".to_string(),
+            title: friendly_title_for_rel(display_key),
+            file_name,
+            url: url.to_string(),
+            mirror_label: infer_mirror_label(url),
+            status: initial_status.to_string(),
             bytes_downloaded: 0,
-            total_bytes: None,
-            message: "正在连接下载服务器...".to_string(),
+            total_bytes: total_hint,
+            speed_bps: 0.0,
+            peak_speed_bps: 0.0,
+            eta_seconds: None,
+            attempt: 1,
+            max_attempts: 3,
+            started_ms: now,
+            finished_ms: None,
+            message: initial_msg,
             updated_ms: now,
         },
     );
-    drop(map);
-    LAST_PROGRESS_PUSH_MS.store(now, Ordering::Relaxed);
-    events::publish(BusEvent::DownloadProgress);
-    Ok(())
+    reg.cancel_flags.insert(map_key.to_string(), cancel.clone());
+    drop(reg);
+    publish_progress_event(true);
+    Ok(cancel)
 }
 
-fn update_download_progress(
-    map_key: &str,
-    display_key: &str,
-    status: &str,
-    bytes_downloaded: u64,
-    total_bytes: Option<u64>,
-    message: &str,
-) {
+fn mutate_download_progress<F>(map_key: &str, force_push: bool, f: F)
+where
+    F: FnOnce(&mut DownloadProgress, u64),
+{
     let now = now_unix_ms();
-    if let Ok(mut map) = progress_map().lock() {
-        map.insert(
-            map_key.to_string(),
-            DownloadProgress {
-                key: display_key.to_string(),
-                status: status.to_string(),
-                bytes_downloaded,
-                total_bytes,
-                message: message.to_string(),
-                updated_ms: now,
-            },
-        );
-    }
-    let is_terminal = status != "downloading" || bytes_downloaded == 0;
-    if is_terminal {
-        LAST_PROGRESS_PUSH_MS.store(now, Ordering::Relaxed);
-        events::publish(BusEvent::DownloadProgress);
-    } else {
-        let prev = LAST_PROGRESS_PUSH_MS.load(Ordering::Relaxed);
-        if now.saturating_sub(prev) >= 80
-            && LAST_PROGRESS_PUSH_MS
-                .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        {
-            events::publish(BusEvent::DownloadProgress);
+    let (lock, _) = dl_registry();
+    if let Ok(mut reg) = lock.lock() {
+        if let Some(entry) = reg.tasks.get_mut(map_key) {
+            f(entry, now);
+            entry.updated_ms = now;
         }
     }
+    publish_progress_event(force_push);
 }
 
-/// Snapshot of active and recently finished downloads for lock-free UI progress polling.
+fn cleanup_cancel_flag(map_key: &str) {
+    let (lock, _) = dl_registry();
+    if let Ok(mut reg) = lock.lock() {
+        reg.cancel_flags.remove(map_key);
+    }
+}
+
+/// Mark a recently downloaded resource as entering the local apply/reload phase.
+pub fn mark_download_applying(packs_root: &Path, rel_path: &str, message: &str) {
+    let norm = rel_path.replace('\\', "/");
+    let clean = norm.trim_start_matches('/');
+    let map_key = join_rel(packs_root, clean).to_string_lossy().to_ascii_lowercase();
+    mutate_download_progress(&map_key, true, |p, _| {
+        if p.status == "done" || p.status == "downloading" {
+            p.status = "applying".to_string();
+            p.speed_bps = 0.0;
+            p.eta_seconds = Some(0.0);
+            p.message = message.to_string();
+        }
+    });
+}
+
+/// Mark a resource in `"applying"` phase as fully done or failed.
+pub fn finish_download_apply(packs_root: &Path, rel_path: &str, ok: bool, message: &str) {
+    let norm = rel_path.replace('\\', "/");
+    let clean = norm.trim_start_matches('/');
+    let map_key = join_rel(packs_root, clean).to_string_lossy().to_ascii_lowercase();
+    mutate_download_progress(&map_key, true, |p, now| {
+        if p.status == "applying" || p.status == "downloading" {
+            p.status = if ok { "done".to_string() } else { "error".to_string() };
+            p.speed_bps = 0.0;
+            p.eta_seconds = if ok { Some(0.0) } else { None };
+            p.finished_ms = Some(now);
+            p.message = message.to_string();
+        }
+    });
+}
+
+/// Request cancellation of a single download by its `id` or `key`.
+pub fn cancel_download(id_or_key: &str) -> bool {
+    let target = id_or_key.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let (lock, cvar) = dl_registry();
+    let Ok(mut reg) = lock.lock() else {
+        return false;
+    };
+    let found_id = reg
+        .tasks
+        .iter()
+        .find(|(k, v)| k.eq_ignore_ascii_case(target) || v.key.eq_ignore_ascii_case(target))
+        .map(|(k, _)| k.clone());
+    let Some(id) = found_id else {
+        return false;
+    };
+    let mut cancelled = false;
+    if let Some(flag) = reg.cancel_flags.get(&id) {
+        flag.store(true, Ordering::Release);
+        cancelled = true;
+    }
+    let now = now_unix_ms();
+    if let Some(entry) = reg.tasks.get_mut(&id) {
+        if entry.status == "queued" || entry.status == "downloading" {
+            entry.status = "cancelled".to_string();
+            entry.speed_bps = 0.0;
+            entry.eta_seconds = None;
+            entry.finished_ms = Some(now);
+            entry.updated_ms = now;
+            entry.message = "已手动取消".to_string();
+            cancelled = true;
+        }
+    }
+    if cancelled {
+        cvar.notify_all();
+    }
+    drop(reg);
+    if cancelled {
+        publish_progress_event(true);
+    }
+    cancelled
+}
+
+/// Request cancellation of all active and queued downloads.
+pub fn cancel_all_downloads() -> usize {
+    let (lock, cvar) = dl_registry();
+    let Ok(mut reg) = lock.lock() else {
+        return 0;
+    };
+    let now = now_unix_ms();
+    let mut count = 0usize;
+    for flag in reg.cancel_flags.values() {
+        flag.store(true, Ordering::Release);
+    }
+    for entry in reg.tasks.values_mut() {
+        if entry.status == "queued" || entry.status == "downloading" {
+            entry.status = "cancelled".to_string();
+            entry.speed_bps = 0.0;
+            entry.eta_seconds = None;
+            entry.finished_ms = Some(now);
+            entry.updated_ms = now;
+            entry.message = "已手动取消".to_string();
+            count += 1;
+        }
+    }
+    if count > 0 {
+        cvar.notify_all();
+    }
+    drop(reg);
+    if count > 0 {
+        publish_progress_event(true);
+    }
+    count
+}
+
+/// Clear all finished (`done` / `error` / `cancelled`) download records while keeping active/queued items.
+pub fn clear_finished_downloads() -> usize {
+    let (lock, _) = dl_registry();
+    let Ok(mut reg) = lock.lock() else {
+        return 0;
+    };
+    let before = reg.tasks.len();
+    reg.tasks.retain(|_, v| {
+        v.status == "downloading" || v.status == "queued" || v.status == "applying"
+    });
+    let removed = before.saturating_sub(reg.tasks.len());
+    drop(reg);
+    if removed > 0 {
+        publish_progress_event(true);
+    }
+    removed
+}
+
+/// Remove a single finished download record from history.
+pub fn remove_download_record(id_or_key: &str) -> bool {
+    let target = id_or_key.trim();
+    let (lock, _) = dl_registry();
+    let Ok(mut reg) = lock.lock() else {
+        return false;
+    };
+    let found_id = reg
+        .tasks
+        .iter()
+        .find(|(k, v)| {
+            (k.eq_ignore_ascii_case(target) || v.key.eq_ignore_ascii_case(target))
+                && v.status != "downloading"
+                && v.status != "queued"
+                && v.status != "applying"
+        })
+        .map(|(k, _)| k.clone());
+    let removed = found_id.and_then(|id| reg.tasks.remove(&id)).is_some();
+    drop(reg);
+    if removed {
+        publish_progress_event(true);
+    }
+    removed
+}
+
+fn status_sort_rank(status: &str) -> u8 {
+    match status {
+        "downloading" => 0,
+        "applying" => 1,
+        "queued" => 2,
+        "error" => 3,
+        "done" => 4,
+        "cancelled" => 5,
+        _ => 6,
+    }
+}
+
+/// Snapshot of active, queued, and recent download history.
 pub fn current_download_progress() -> Vec<DownloadProgress> {
-    let Ok(mut map) = progress_map().lock() else {
+    let (lock, _) = dl_registry();
+    let Ok(mut reg) = lock.lock() else {
         return Vec::new();
     };
     let now = now_unix_ms();
-    map.retain(|_, v| v.status == "downloading" || now.saturating_sub(v.updated_ms) < 30_000);
-    let mut list: Vec<DownloadProgress> = map.values().cloned().collect();
-    list.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms));
+    // Retain active/queued/applying tasks and up to 2 hours of history (capped to 60 items).
+    reg.tasks.retain(|_, v| {
+        v.status == "downloading"
+            || v.status == "queued"
+            || v.status == "applying"
+            || now.saturating_sub(v.updated_ms) < 7_200_000
+    });
+    let mut list: Vec<DownloadProgress> = reg.tasks.values().cloned().collect();
+    list.sort_by(|a, b| {
+        status_sort_rank(&a.status)
+            .cmp(&status_sort_rank(&b.status))
+            .then_with(|| b.updated_ms.cmp(&a.updated_ms))
+    });
+    if list.len() > 60 {
+        list.truncate(60);
+    }
     list
+}
+
+/// Build an aggregated summary + full list snapshot for the Settings UI floating bar and Download Center page.
+pub fn download_progress_snapshot() -> serde_json::Value {
+    let downloads = current_download_progress();
+    let mut active_count = 0usize;
+    let mut queued_count = 0usize;
+    let mut applying_count = 0usize;
+    let mut done_count = 0usize;
+    let mut error_count = 0usize;
+    let mut cancelled_count = 0usize;
+    let mut total_speed_bps = 0.0f64;
+    let mut total_bytes_downloaded = 0u64;
+    let mut total_bytes_expected_sum = 0u64;
+    let mut all_have_total = true;
+    let mut in_flight_count = 0usize;
+
+    for d in &downloads {
+        match d.status.as_str() {
+            "downloading" => {
+                active_count += 1;
+                in_flight_count += 1;
+                total_speed_bps += d.speed_bps.max(0.0);
+                total_bytes_downloaded = total_bytes_downloaded.saturating_add(d.bytes_downloaded);
+                if let Some(tot) = d.total_bytes {
+                    total_bytes_expected_sum = total_bytes_expected_sum.saturating_add(tot);
+                } else {
+                    all_have_total = false;
+                }
+            }
+            "queued" => {
+                queued_count += 1;
+                in_flight_count += 1;
+                if let Some(tot) = d.total_bytes {
+                    total_bytes_expected_sum = total_bytes_expected_sum.saturating_add(tot);
+                } else {
+                    all_have_total = false;
+                }
+            }
+            "applying" => {
+                applying_count += 1;
+                in_flight_count += 1;
+                total_bytes_downloaded = total_bytes_downloaded.saturating_add(d.bytes_downloaded);
+                if let Some(tot) = d.total_bytes {
+                    total_bytes_expected_sum = total_bytes_expected_sum.saturating_add(tot);
+                } else {
+                    total_bytes_expected_sum = total_bytes_expected_sum.saturating_add(d.bytes_downloaded);
+                }
+            }
+            "done" => done_count += 1,
+            "error" => error_count += 1,
+            "cancelled" => cancelled_count += 1,
+            _ => {}
+        }
+    }
+
+    let total_bytes_expected = if in_flight_count > 0 && all_have_total && total_bytes_expected_sum > 0 {
+        Some(total_bytes_expected_sum)
+    } else if in_flight_count > 0 && total_bytes_expected_sum > 0 {
+        Some(total_bytes_expected_sum)
+    } else {
+        None
+    };
+
+    let overall_pct = total_bytes_expected.map(|tot| {
+        if tot == 0 {
+            100.0
+        } else {
+            ((total_bytes_downloaded as f64 / tot as f64) * 100.0).clamp(0.0, 100.0)
+        }
+    });
+
+    let eta_seconds = if total_speed_bps > 1.0 {
+        total_bytes_expected.map(|tot| {
+            let rem = tot.saturating_sub(total_bytes_downloaded) as f64;
+            (rem / total_speed_bps).max(0.0)
+        })
+    } else {
+        None
+    };
+
+    let summary = DownloadSummary {
+        active_count,
+        queued_count,
+        applying_count,
+        done_count,
+        error_count,
+        cancelled_count,
+        total_speed_bps,
+        total_bytes_downloaded,
+        total_bytes_expected,
+        overall_pct,
+        eta_seconds,
+    };
+
+    serde_json::json!({
+        "downloads": downloads,
+        "summary": summary,
+    })
 }
 
 #[cfg(windows)]
@@ -1182,12 +1687,16 @@ fn http_download_once(
     tmp_path: &Path,
     proxy: Option<&str>,
     map_key: &str,
-    progress_key: &str,
+    total_hint: Option<u64>,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<(u32, u64), String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("下载已取消".to_string());
+    }
     let (secure, host, port, path_and_query) = parse_http_url(url)?;
 
     unsafe {
-        let agent_w = wide_null("ZIME-Runtime/0.1 (WinHTTP)");
+        let agent_w = wide_null("ZIME-Runtime/0.2 (WinHTTP)");
         let proxy_w = proxy.map(wide_null);
         let bypass_w = wide_null("<local>");
 
@@ -1281,8 +1790,8 @@ fn http_download_once(
             return Ok((status_code, 0));
         }
 
-        // Best-effort Content-Length query for accurate percentage progress
-        let total_expected: Option<u64> = {
+        // Best-effort Content-Length query, falling back to manifest size_bytes hint
+        let header_len: Option<u64> = {
             let mut cl_buf = [0u16; 64];
             let mut cl_size = (cl_buf.len() * 2) as u32;
             let mut cl_idx: u32 = 0;
@@ -1303,7 +1812,17 @@ fn http_download_once(
                 None
             }
         };
-        update_download_progress(map_key, progress_key, "downloading", 0, total_expected, "正在下载...");
+        let total_expected = header_len.or(total_hint);
+        mutate_download_progress(map_key, true, |p, _| {
+            p.status = "downloading".to_string();
+            p.url = url.to_string();
+            p.mirror_label = infer_mirror_label(url);
+            p.bytes_downloaded = 0;
+            p.total_bytes = total_expected;
+            p.speed_bps = 0.0;
+            p.eta_seconds = None;
+            p.message = "正在下载...".to_string();
+        });
 
         let file = File::create(tmp_path)
             .map_err(|e| format!("创建临时下载文件 {} 失败: {}", tmp_path.display(), e))?;
@@ -1311,7 +1830,15 @@ fn http_download_once(
         let mut buf = vec![0u8; 64 * 1024];
         let mut total: u64 = 0;
 
+        let started_at = Instant::now();
+        let mut last_sample_at = started_at;
+        let mut last_sample_bytes: u64 = 0;
+        let mut ema_speed: f64 = 0.0;
+
         loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err("下载已取消".to_string());
+            }
             let mut bytes_read: u32 = 0;
             WinHttpReadData(
                 request.0,
@@ -1327,14 +1854,42 @@ fn http_download_once(
                 .write_all(&buf[..bytes_read as usize])
                 .map_err(|e| format!("写入下载文件失败: {}", e))?;
             total += bytes_read as u64;
-            update_download_progress(
-                map_key,
-                progress_key,
-                "downloading",
-                total,
-                total_expected,
-                "正在下载...",
-            );
+
+            let now_inst = Instant::now();
+            let dt = now_inst.duration_since(last_sample_at).as_secs_f64();
+            if dt >= 0.22 {
+                let delta = total.saturating_sub(last_sample_bytes) as f64;
+                let inst_speed = delta / dt;
+                ema_speed = if ema_speed <= 0.0 {
+                    inst_speed
+                } else {
+                    ema_speed * 0.65 + inst_speed * 0.35
+                };
+                last_sample_at = now_inst;
+                last_sample_bytes = total;
+            } else if ema_speed <= 0.0 {
+                let elapsed = now_inst.duration_since(started_at).as_secs_f64().max(0.05);
+                ema_speed = total as f64 / elapsed;
+            }
+
+            let effective_total = total_expected.map(|t| t.max(total));
+            let eta = if ema_speed > 1.0 {
+                effective_total.map(|tot| (tot.saturating_sub(total) as f64 / ema_speed).max(0.0))
+            } else {
+                None
+            };
+            let cur_speed = ema_speed;
+            mutate_download_progress(map_key, false, |p, _| {
+                p.status = "downloading".to_string();
+                p.bytes_downloaded = total;
+                p.total_bytes = effective_total;
+                p.speed_bps = cur_speed;
+                if cur_speed > p.peak_speed_bps {
+                    p.peak_speed_bps = cur_speed;
+                }
+                p.eta_seconds = eta;
+                p.message = "正在下载...".to_string();
+            });
         }
 
         writer
@@ -1350,8 +1905,12 @@ fn http_download_once(
     tmp_path: &Path,
     proxy: Option<&str>,
     map_key: &str,
-    progress_key: &str,
+    total_hint: Option<u64>,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<(u32, u64), String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("下载已取消".to_string());
+    }
     let mut cmd = std::process::Command::new("curl");
     cmd.args(["-fsSL", "--connect-timeout", "15", "--max-time", "120", "-o"])
         .arg(tmp_path)
@@ -1359,14 +1918,35 @@ fn http_download_once(
     if let Some(p) = proxy {
         cmd.args(["-x", p]);
     }
-    update_download_progress(map_key, progress_key, "downloading", 0, None, "正在下载...");
+    mutate_download_progress(map_key, true, |p, _| {
+        p.status = "downloading".to_string();
+        p.url = url.to_string();
+        p.mirror_label = infer_mirror_label(url);
+        p.total_bytes = total_hint;
+        p.message = "正在下载...".to_string();
+    });
+    let started_at = Instant::now();
     let status = cmd
         .status()
         .map_err(|e| format!("调用 curl 下载失败: {}", e))?;
+    if cancel.load(Ordering::Acquire) {
+        let _ = fs::remove_file(tmp_path);
+        return Err("下载已取消".to_string());
+    }
     if !status.success() {
         return Err(format!("curl 下载失败 (exit={:?})", status.code()));
     }
     let total = fs::metadata(tmp_path).map(|m| m.len()).unwrap_or(0);
+    let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
+    let avg_speed = total as f64 / elapsed;
+    mutate_download_progress(map_key, false, |p, _| {
+        p.bytes_downloaded = total;
+        p.total_bytes = Some(total);
+        p.speed_bps = avg_speed;
+        if avg_speed > p.peak_speed_bps {
+            p.peak_speed_bps = avg_speed;
+        }
+    });
     Ok((200, total))
 }
 
@@ -1386,102 +1966,222 @@ pub fn download_url_to_file_with_key(
     dst: &Path,
     progress_key: &str,
 ) -> Result<(), String> {
+    download_urls_to_file_with_hint(&[url.to_string()], dst, progress_key, None)
+}
+
+fn download_urls_to_file_with_hint(
+    urls: &[String],
+    dst: &Path,
+    progress_key: &str,
+    total_hint: Option<u64>,
+) -> Result<(), String> {
+    let first_url = urls.first().map(|s| s.as_str()).unwrap_or("");
     let map_key = dst.to_string_lossy().to_ascii_lowercase();
-    try_begin_download_progress(&map_key, progress_key)?;
-    if let Some(parent) = dst.parent() {
-        if let Err(e) = fs::create_dir_all(parent) {
-            let msg = format!("无法创建目录 {}: {}", parent.display(), e);
-            update_download_progress(&map_key, progress_key, "error", 0, None, &msg);
-            return Err(msg);
+    let cancel = try_enqueue_download(&map_key, progress_key, first_url, total_hint)?;
+
+    let slot_guard = match DownloadSlotGuard::acquire(&cancel) {
+        Ok(g) => g,
+        Err(e) => {
+            mutate_download_progress(&map_key, true, |p, now| {
+                p.status = "cancelled".to_string();
+                p.speed_bps = 0.0;
+                p.eta_seconds = None;
+                p.finished_ms = Some(now);
+                p.message = e.clone();
+            });
+            cleanup_cancel_flag(&map_key);
+            return Err(e);
         }
-    }
-    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dst.with_extension(format!(
-        "{}.downloading.{}.{}",
-        dst.extension().and_then(|e| e.to_str()).unwrap_or("tmp"),
-        std::process::id(),
-        seq
-    ));
-    let _ = fs::remove_file(&tmp);
+    };
 
-    let sys_proxy = detect_winhttp_proxy();
-    log_line(
-        "PACKS",
-        &format!(
-            "WinHTTP downloading {} -> {}{}",
-            url,
-            dst.display(),
-            sys_proxy
-                .as_deref()
-                .map(|p| format!(" (proxy={})", p))
-                .unwrap_or_default()
-        ),
-    );
-
-    let mut last_err = String::new();
-    for attempt in 1..=3 {
+    let result = (|| -> Result<(), String> {
+        if let Some(parent) = dst.parent() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                let msg = format!("无法创建目录 {}: {}", parent.display(), e);
+                mutate_download_progress(&map_key, true, |p, now| {
+                    p.status = "error".to_string();
+                    p.speed_bps = 0.0;
+                    p.eta_seconds = None;
+                    p.finished_ms = Some(now);
+                    p.message = msg.clone();
+                });
+                return Err(msg);
+            }
+        }
+        let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dst.with_extension(format!(
+            "{}.downloading.{}.{}",
+            dst.extension().and_then(|e| e.to_str()).unwrap_or("tmp"),
+            std::process::id(),
+            seq
+        ));
         let _ = fs::remove_file(&tmp);
-        if attempt > 1 {
-            update_download_progress(
-                &map_key,
-                progress_key,
-                "downloading",
-                0,
-                None,
-                &format!("连接中断，正在第 {} 次重试...", attempt),
-            );
-        }
-        match http_download_once(url, &tmp, sys_proxy.as_deref(), &map_key, progress_key) {
-            Ok((200, total)) if total > 0 => {
-                if dst.exists() {
-                    let _ = fs::remove_file(dst);
-                }
-                if let Err(e) = fs::rename(&tmp, dst) {
-                    let msg = format!("保存下载文件到 {} 失败: {}", dst.display(), e);
-                    update_download_progress(&map_key, progress_key, "error", total, Some(total), &msg);
-                    return Err(msg);
-                }
+
+        let sys_proxy = detect_winhttp_proxy();
+        let mut last_err = String::new();
+
+        for (url_idx, url) in urls.iter().enumerate() {
+            if cancel.load(Ordering::Acquire) {
+                let _ = fs::remove_file(&tmp);
+                mutate_download_progress(&map_key, true, |p, now| {
+                    p.status = "cancelled".to_string();
+                    p.speed_bps = 0.0;
+                    p.eta_seconds = None;
+                    p.finished_ms = Some(now);
+                    p.message = "已手动取消".to_string();
+                });
+                return Err("下载已取消".to_string());
+            }
+
+            if url_idx > 0 {
                 log_line(
                     "PACKS",
-                    &format!("Saved {} ({} bytes)", dst.display(), total),
+                    &format!("mirror {} failed ({}), falling back to {}", urls[url_idx - 1], last_err, url),
                 );
-                update_download_progress(
-                    &map_key,
-                    progress_key,
-                    "done",
-                    total,
-                    Some(total),
-                    "下载完成",
-                );
-                return Ok(());
+                mutate_download_progress(&map_key, true, |p, _| {
+                    p.status = "downloading".to_string();
+                    p.url = url.to_string();
+                    p.mirror_label = infer_mirror_label(url);
+                    p.bytes_downloaded = 0;
+                    p.speed_bps = 0.0;
+                    p.eta_seconds = None;
+                    p.attempt = 1;
+                    p.message = format!("主源失败，自动回退 {}...", infer_mirror_label(url));
+                });
             }
-            Ok((200, _)) => {
-                let _ = fs::remove_file(&tmp);
-                last_err = format!("下载的文件为空: {}", url);
-            }
-            Ok((code, _)) => {
-                let _ = fs::remove_file(&tmp);
-                // Do not retry 4xx client errors (e.g. 404 Not Found)
-                if (400..500).contains(&code) {
-                    let msg = format!("从 GitHub 拉取失败 ({}): HTTP {}", url, code);
-                    update_download_progress(&map_key, progress_key, "error", 0, None, &msg);
-                    return Err(msg);
-                }
-                last_err = format!("HTTP {}", code);
-            }
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                last_err = e;
-            }
-        }
-        if attempt < 3 {
-            thread::sleep(Duration::from_millis(500 * attempt as u64));
-        }
-    }
 
-    let msg = format!("从 GitHub 拉取失败 ({}): {}", url, last_err);
-    update_download_progress(&map_key, progress_key, "error", 0, None, &msg);
-    Err(msg)
+            log_line(
+                "PACKS",
+                &format!(
+                    "WinHTTP downloading {} -> {}{}",
+                    url,
+                    dst.display(),
+                    sys_proxy
+                        .as_deref()
+                        .map(|p| format!(" (proxy={})", p))
+                        .unwrap_or_default()
+                ),
+            );
+
+            for attempt in 1..=3 {
+                if cancel.load(Ordering::Acquire) {
+                    let _ = fs::remove_file(&tmp);
+                    mutate_download_progress(&map_key, true, |p, now| {
+                        p.status = "cancelled".to_string();
+                        p.speed_bps = 0.0;
+                        p.eta_seconds = None;
+                        p.finished_ms = Some(now);
+                        p.message = "已手动取消".to_string();
+                    });
+                    return Err("下载已取消".to_string());
+                }
+                let _ = fs::remove_file(&tmp);
+                mutate_download_progress(&map_key, attempt > 1, |p, _| {
+                    p.status = "downloading".to_string();
+                    p.url = url.to_string();
+                    p.mirror_label = infer_mirror_label(url);
+                    p.attempt = attempt;
+                    if attempt > 1 {
+                        p.bytes_downloaded = 0;
+                        p.speed_bps = 0.0;
+                        p.eta_seconds = None;
+                        p.message = format!("连接中断，正在第 {} 次重试...", attempt);
+                    }
+                });
+
+                match http_download_once(
+                    url,
+                    &tmp,
+                    sys_proxy.as_deref(),
+                    &map_key,
+                    total_hint,
+                    &cancel,
+                ) {
+                    Ok((200, total)) if total > 0 => {
+                        if dst.exists() {
+                            let _ = fs::remove_file(dst);
+                        }
+                        if let Err(e) = fs::rename(&tmp, dst) {
+                            let msg = format!("保存下载文件到 {} 失败: {}", dst.display(), e);
+                            mutate_download_progress(&map_key, true, |p, now| {
+                                p.status = "error".to_string();
+                                p.bytes_downloaded = total;
+                                p.total_bytes = Some(total);
+                                p.speed_bps = 0.0;
+                                p.eta_seconds = None;
+                                p.finished_ms = Some(now);
+                                p.message = msg.clone();
+                            });
+                            return Err(msg);
+                        }
+                        log_line(
+                            "PACKS",
+                            &format!("Saved {} ({} bytes)", dst.display(), total),
+                        );
+                        mutate_download_progress(&map_key, true, |p, now| {
+                            let elapsed = now.saturating_sub(p.started_ms).max(50) as f64 / 1000.0;
+                            let avg_speed = total as f64 / elapsed;
+                            p.status = "done".to_string();
+                            p.bytes_downloaded = total;
+                            p.total_bytes = Some(total);
+                            p.speed_bps = avg_speed;
+                            if avg_speed > p.peak_speed_bps {
+                                p.peak_speed_bps = avg_speed;
+                            }
+                            p.eta_seconds = Some(0.0);
+                            p.finished_ms = Some(now);
+                            p.message = "下载完成".to_string();
+                        });
+                        return Ok(());
+                    }
+                    Ok((200, _)) => {
+                        let _ = fs::remove_file(&tmp);
+                        last_err = format!("下载的文件为空: {}", url);
+                    }
+                    Ok((code, _)) => {
+                        let _ = fs::remove_file(&tmp);
+                        // Do not retry 4xx client errors on the same URL
+                        if (400..500).contains(&code) {
+                            last_err = format!("HTTP {} ({})", code, url);
+                            break;
+                        }
+                        last_err = format!("HTTP {}", code);
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp);
+                        if cancel.load(Ordering::Acquire) {
+                            mutate_download_progress(&map_key, true, |p, now| {
+                                p.status = "cancelled".to_string();
+                                p.speed_bps = 0.0;
+                                p.eta_seconds = None;
+                                p.finished_ms = Some(now);
+                                p.message = "已手动取消".to_string();
+                            });
+                            return Err("下载已取消".to_string());
+                        }
+                        last_err = e;
+                    }
+                }
+                if attempt < 3 {
+                    thread::sleep(Duration::from_millis(500 * attempt as u64));
+                }
+            }
+        }
+
+        let msg = format!("下载失败: {}", last_err);
+        mutate_download_progress(&map_key, true, |p, now| {
+            p.status = "error".to_string();
+            p.speed_bps = 0.0;
+            p.eta_seconds = None;
+            p.finished_ms = Some(now);
+            p.message = msg.clone();
+        });
+        Err(msg)
+    })();
+
+    drop(slot_guard);
+    cleanup_cancel_flag(&map_key);
+    result
 }
 
 /// Download a relative path from the configured mirror (with optional GitHub fallback) into `packs_root/<rel_path>`.
@@ -1502,22 +2202,9 @@ pub fn ensure_remote_file(
         }
     }
     let urls = candidate_urls_for_asset(packs_root, clean_rel);
-    let mut last_err = String::new();
-    for (idx, url) in urls.iter().enumerate() {
-        match download_url_to_file_with_key(url, &local_path, clean_rel) {
-            Ok(()) => return Ok(local_path),
-            Err(e) => {
-                if idx + 1 < urls.len() {
-                    log_line(
-                        "PACKS",
-                        &format!("mirror {} failed ({}), falling back to {}", url, e, urls[idx + 1]),
-                    );
-                }
-                last_err = e;
-            }
-        }
-    }
-    Err(last_err)
+    let size_hint = manifest_size_hint(packs_root, clean_rel);
+    download_urls_to_file_with_hint(&urls, &local_path, clean_rel, size_hint)?;
+    Ok(local_path)
 }
 
 /// Delete a locally downloaded file under `packs_root/<rel_path>`.
@@ -2536,5 +3223,44 @@ mod tests {
             app_root.join("config").join("zime_config.json"),
             "config_path must be <app_root>/config/zime_config.json"
         );
+    }
+
+    #[test]
+    fn test_download_manager_friendly_titles_and_lifecycle() {
+        assert!(friendly_title_for_rel("ngram/zh_trigram.bin").contains("词级"));
+        assert!(friendly_title_for_rel("dicts/base/rime_ice_zh.tsv").contains("雾凇"));
+        assert!(friendly_title_for_rel("shuangpin/xiaohe.json").contains("小鹤"));
+        assert!(friendly_title_for_rel("manifest.json").contains("清单"));
+
+        let fake_key = "test_fake_dl_lifecycle_key";
+        let _cancel = try_enqueue_download(
+            fake_key,
+            "ngram/zh_trigram.bin",
+            "https://github.com/Zhizhu0/zime-packs/releases/latest/download/zh_trigram.bin",
+            Some(10_000),
+        )
+        .expect("enqueue");
+        mutate_download_progress(fake_key, false, |p, _| {
+            p.status = "downloading".to_string();
+            p.bytes_downloaded = 5_000;
+            p.speed_bps = 1_000.0;
+            p.eta_seconds = Some(5.0);
+        });
+        let snap = download_progress_snapshot();
+        assert!(snap["summary"]["active_count"].as_u64().unwrap() >= 1);
+        assert!(snap["summary"]["total_speed_bps"].as_f64().unwrap() >= 1000.0);
+
+        assert!(cancel_download(fake_key));
+        let snap2 = download_progress_snapshot();
+        let entry = snap2["downloads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == fake_key)
+            .unwrap();
+        assert_eq!(entry["status"], "cancelled");
+
+        assert!(remove_download_record(fake_key));
+        cleanup_cancel_flag(fake_key);
     }
 }

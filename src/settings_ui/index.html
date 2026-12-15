@@ -1,0 +1,1138 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ZIME 输入法设置</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+<link rel="icon" type="image/x-icon" sizes="16x16 32x32 48x48 64x64" href="/favicon.ico" />
+<link rel="shortcut icon" type="image/x-icon" href="/favicon.ico" />
+<link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+
+<aside class="sidebar">
+  <div class="brand" onclick="switchTab('home')" title="返回总览">
+    <div class="brand-logo">
+      <svg viewBox="0 0 28 28" width="22" height="22" fill="none" aria-hidden="true">
+        <path d="M6 7.5h16L7.5 20.5h14.5" stroke="#fff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+    </div>
+    <div class="brand-text">
+      <div class="brand-title">ZIME</div>
+      <div class="brand-sub" id="sidebarStatusSub">智能无模式输入法</div>
+    </div>
+  </div>
+
+  <nav class="nav" id="nav">
+    <div class="nav-group">
+      <div class="nav-group-label">开始</div>
+      <button class="nav-btn active" data-tab="home">
+        <span class="nav-ico">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 9.5L10 3.5l7 6V16.5a1 1 0 0 1-1 1h-4v-4.5H8v4.5H4a1 1 0 0 1-1-1V9.5Z" stroke-linejoin="round"/></svg>
+        </span>
+        <span class="nav-label">总览</span>
+        <span class="nav-dot-status" id="navHomeStatusDot"></span>
+      </button>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-label">常用</div>
+      <button class="nav-btn" data-tab="habits">
+        <span class="nav-ico">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="2.5" y="4.5" width="15" height="11" rx="2.5"/><path d="M5.5 8h1.5M9.25 8h1.5M13 8h1.5M6.5 12h7" stroke-linecap="round"/></svg>
+        </span>
+        <span class="nav-label">输入习惯</span>
+      </button>
+      <button class="nav-btn" data-tab="keyboard">
+        <span class="nav-ico">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="3" width="6" height="6" rx="1.5"/><rect x="11" y="3" width="6" height="6" rx="1.5"/><rect x="3" y="11" width="6" height="6" rx="1.5"/><rect x="11" y="11" width="6" height="6" rx="1.5"/></svg>
+        </span>
+        <span class="nav-label">双拼与键位</span>
+      </button>
+      <button class="nav-btn" data-tab="smart">
+        <span class="nav-ico">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M10 2.5l1.9 4.6 4.6 1.9-4.6 1.9L10 15.5l-1.9-4.6L3.5 9l4.6-1.9L10 2.5Z" stroke-linejoin="round"/></svg>
+        </span>
+        <span class="nav-label">智能与记忆</span>
+      </button>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-label">资源</div>
+      <button class="nav-btn" data-tab="resources">
+        <span class="nav-ico">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3.5 6.5L10 3l6.5 3.5V13.5L10 17l-6.5-3.5V6.5Z" stroke-linejoin="round"/><path d="M10 10v7M3.5 6.5L10 10l6.5-3.5" stroke-linejoin="round"/></svg>
+        </span>
+        <span class="nav-label">资源中心</span>
+        <span class="nav-badge warn" id="navResourcesBadge" style="display:none">0</span>
+      </button>
+      <button class="nav-btn" data-tab="downloads">
+        <span class="nav-ico">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M10 3.5v9M6.5 9.5L10 13l3.5-3.5M4 15.5h12" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </span>
+        <span class="nav-label">下载管理</span>
+        <span class="nav-badge info" id="navDownloadsBadge" style="display:none">0</span>
+      </button>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-label">进阶</div>
+      <button class="nav-btn" data-tab="engine">
+        <span class="nav-ico">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 6h12M4 10h12M4 14h12" stroke-linecap="round"/><circle cx="7.5" cy="6" r="1.7" fill="var(--sidebar)"/><circle cx="13" cy="10" r="1.7" fill="var(--sidebar)"/><circle cx="9" cy="14" r="1.7" fill="var(--sidebar)"/></svg>
+        </span>
+        <span class="nav-label">混输与解码</span>
+      </button>
+      <button class="nav-btn" data-tab="context">
+        <span class="nav-ico">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="10" cy="10" r="6.5"/><path d="M10 6.5v3.5l2.5 1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </span>
+        <span class="nav-label">上下文与空间</span>
+      </button>
+      <button class="nav-btn" data-tab="system">
+        <span class="nav-ico">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="10" cy="10" r="2.6"/><path d="M10 3.2v1.6M10 15.2v1.6M3.2 10h1.6M15.2 10h1.6M5.2 5.2l1.1 1.1M13.7 13.7l1.1 1.1M14.8 5.2l-1.1 1.1M6.3 13.7l-1.1 1.1" stroke-linecap="round"/></svg>
+        </span>
+        <span class="nav-label">存储与高级</span>
+      </button>
+    </div>
+  </nav>
+
+  <div class="sidebar-foot">
+    <button class="btn btn-soft btn-full" onclick="openSoftKb()">
+      <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="2.5" y="4.5" width="15" height="11" rx="2.5"/><path d="M6 12h8" stroke-linecap="round"/></svg>
+      <span>软键盘</span>
+    </button>
+  </div>
+</aside>
+
+<main class="main">
+  <header class="topbar">
+    <div class="topbar-left">
+      <h1 id="pageTitle">总览</h1>
+      <span class="topbar-pill" id="topbarModePill">中文</span>
+    </div>
+    <div class="topbar-actions">
+      <button class="icon-pill-btn" id="topbarUpdatePill" style="display:none" onclick="locateNextUpdate()" title="定位可更新资源">
+        <span class="dot-amber"></span>
+        <span id="topbarUpdateText">0 项更新</span>
+      </button>
+      <span class="sync-pill" id="saveState"><span class="sync-dot"></span><span>已同步</span></span>
+    </div>
+  </header>
+
+  <div class="content" id="mainScroll">
+
+    <!-- ==================== 1. HOME / OVERVIEW ==================== -->
+    <section class="section active" id="tab-home">
+      <!-- Hero Readiness Banner -->
+      <div class="hero-card" id="homeHeroCard">
+        <div class="hero-left">
+          <div class="hero-orb" id="homeHeroOrb">
+            <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M5 13l4 4L19 7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </div>
+          <div>
+            <div class="hero-title" id="homeHeroTitle">正在检查引擎状态…</div>
+            <div class="hero-sub" id="homeHeroSub">等待后台连接</div>
+          </div>
+        </div>
+        <div class="hero-actions" id="homeHeroActions"></div>
+      </div>
+
+      <!-- Visual 3-Step Getting Started Guide (Shown only when not ready) -->
+      <div class="stepper-card" id="homeStepperCard" style="display:none">
+        <div class="stepper-grid">
+          <div class="step-box" id="stepBox1" onclick="syncRemotePacks()">
+            <div class="step-num">1</div>
+            <div class="step-body">
+              <div class="step-name">获取资源目录</div>
+              <div class="step-tag" id="stepTag1">待获取</div>
+            </div>
+            <div class="step-arrow">›</div>
+          </div>
+          <div class="step-box" id="stepBox2" onclick="switchTab('resources');setResourceSubTab('core')">
+            <div class="step-num">2</div>
+            <div class="step-body">下载基础词库</div>
+            <div class="step-tag" id="stepTag2">需下载</div>
+            <div class="step-arrow">›</div>
+          </div>
+          <div class="step-box" id="stepBox3" onclick="switchTab('resources');setResourceSubTab('models')">
+            <div class="step-num">3</div>
+            <div class="step-body">选装模型 / 双拼</div>
+            <div class="step-tag" id="stepTag3">推荐下载</div>
+            <div class="step-arrow">›</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Visual Capability Matrix -->
+      <div class="section-head-row">
+        <div class="section-kicker">核心模块状态</div>
+        <button class="link-btn" onclick="switchTab('resources')">前往资源中心 ›</button>
+      </div>
+      <div class="cap-grid" id="homeCapGrid"></div>
+
+      <!-- Quick Toggles Dock -->
+      <div class="section-head-row" style="margin-top:6px">
+        <div class="section-kicker">快捷开关</div>
+        <button class="link-btn" onclick="switchTab('habits')">全部习惯 ›</button>
+      </div>
+      <div class="quick-grid" id="homeQuickGrid">
+        <button class="quick-tile" id="quickPunctTile" onclick="toggleQuickPunct()">
+          <div class="quick-glyph" id="quickPunctGlyph">，。</div>
+          <div class="quick-info">
+            <div class="quick-name">标点模式</div>
+            <div class="quick-val" id="quickPunctVal">中文标点</div>
+          </div>
+        </button>
+        <button class="quick-tile" id="quickScriptTile" onclick="toggleQuickScript()">
+          <div class="quick-glyph" id="quickScriptGlyph">简</div>
+          <div class="quick-info">
+            <div class="quick-name">输出字形</div>
+            <div class="quick-val" id="quickScriptVal">简体中文</div>
+          </div>
+        </button>
+        <button class="quick-tile" id="quickAiTile" onclick="toggleQuickAi()">
+          <div class="quick-glyph ai-glyph">✦</div>
+          <div class="quick-info">
+            <div class="quick-name">AI 建议</div>
+            <div class="quick-val" id="quickAiVal">未启用</div>
+          </div>
+        </button>
+        <button class="quick-tile" onclick="openSoftKb()">
+          <div class="quick-glyph">⌨</div>
+          <div class="quick-info">
+            <div class="quick-name">屏幕软键盘</div>
+            <div class="quick-val">打开 / 隐藏</div>
+          </div>
+        </button>
+      </div>
+    </section>
+
+    <!-- ==================== 2. INPUT HABITS ==================== -->
+    <section class="section" id="tab-habits">
+      <div class="grid-2">
+        <!-- Punctuation Visual Choice -->
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title">标点符号</div>
+            <span class="chip-muted">符号键直出</span>
+          </div>
+          <div class="visual-choice-row">
+            <button class="vchoice" id="btnPunctZh" onclick="setInputMode('punctuation_mode','chinese')">
+              <span class="vchoice-glyph">，。？！</span>
+              <span class="vchoice-label">中文全角</span>
+            </button>
+            <button class="vchoice" id="btnPunctEn" onclick="setInputMode('punctuation_mode','english')">
+              <span class="vchoice-glyph">,.?!</span>
+              <span class="vchoice-label">英文半角</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Script Visual Choice -->
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title">简体 / 繁体</div>
+            <span class="chip-muted">上屏字形</span>
+          </div>
+          <div class="visual-choice-row">
+            <button class="vchoice" id="btnScriptSimp" onclick="setInputMode('script_mode','simplified')">
+              <span class="vchoice-glyph">简</span>
+              <span class="vchoice-label">简体中文</span>
+            </button>
+            <button class="vchoice" id="btnScriptTrad" onclick="setInputMode('script_mode','traditional')">
+              <span class="vchoice-glyph">繁</span>
+              <span class="vchoice-label">繁體中文</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Visual Switch Cards -->
+      <div class="grid-3">
+        <div class="card feature-toggle-card">
+          <div class="ft-top">
+            <div class="ft-icon blue">1.</div>
+            <div class="ft-meta">
+              <div class="card-title">数字后句号出英文点</div>
+              <div class="card-sub">数字后按 <kbd>.</kbd> 自动输出半角点</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="chkPeriodAfterDigitEn" onchange="setInputModeInstant('period_after_digit_english', this.checked)" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="mini-preview-bar">
+            <span class="mp-key">1</span><span class="mp-key">2</span><span class="mp-key accent">.</span><span class="mp-key">5</span>
+            <span class="mp-arrow">→</span>
+            <span class="mp-out">12.5</span>
+          </div>
+        </div>
+
+        <div class="card feature-toggle-card">
+          <div class="ft-top">
+            <div class="ft-icon amber">.</div>
+            <div class="ft-meta">
+              <div class="card-title">小键盘句号恒为英文</div>
+              <div class="card-sub">NumPad <kbd>.</kbd> 始终输出小数点</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="chkNumpadDecimalEn" onchange="setInputModeInstant('numpad_decimal_always_english', this.checked)" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="mini-preview-bar">
+            <span class="mp-key">Num 3</span><span class="mp-key accent">.</span><span class="mp-key">14</span>
+            <span class="mp-arrow">→</span>
+            <span class="mp-out">3.14</span>
+          </div>
+        </div>
+
+        <div class="card feature-toggle-card">
+          <div class="ft-top">
+            <div class="ft-icon emerald">⚙</div>
+            <div class="ft-meta">
+              <div class="card-title">打字快切设置</div>
+              <div class="card-sub">打「英 / 中 / 繁 / 简」候选快切</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="chkInlineSettingCands" onchange="setInputModeInstant('inline_setting_candidates', this.checked)" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="mini-cand-preview">
+            <span class="mc-item active">1. 英</span>
+            <span class="mc-item cmd">2. ⚙ 英文符号</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Shortcut Keycaps Card -->
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="card-title">切换快捷键</div>
+            <div class="card-sub">支持单按修饰键或组合键，留空禁用</div>
+          </div>
+        </div>
+        <div class="shortcut-list">
+          <div class="shortcut-row">
+            <div class="sc-info">
+              <span class="sc-dot" style="background:var(--accent)"></span>
+              <div>
+                <div class="sc-title">中 / 英文输入切换</div>
+                <div class="sc-preview" id="scPreviewInput"></div>
+              </div>
+            </div>
+            <div class="sc-controls">
+              <input type="text" id="scToggleInput" class="sc-input" placeholder="未设置" oninput="setShortcutValue('toggle_input_mode', this.value)" />
+              <button class="btn btn-sm" id="recToggleInput" onclick="startShortcutRecord('toggle_input_mode','scToggleInput','recToggleInput')">录制</button>
+              <button class="btn btn-sm btn-ghost" onclick="setShortcutValue('toggle_input_mode','',true);renderInputHabits()">清空</button>
+            </div>
+          </div>
+
+          <div class="shortcut-row">
+            <div class="sc-info">
+              <span class="sc-dot" style="background:#ec4899"></span>
+              <div>
+                <div class="sc-title">中 / 英文标点切换</div>
+                <div class="sc-preview" id="scPreviewPunct"></div>
+              </div>
+            </div>
+            <div class="sc-controls">
+              <input type="text" id="scTogglePunct" class="sc-input" placeholder="未设置" oninput="setShortcutValue('toggle_punctuation_mode', this.value)" />
+              <button class="btn btn-sm" id="recTogglePunct" onclick="startShortcutRecord('toggle_punctuation_mode','scTogglePunct','recTogglePunct')">录制</button>
+              <button class="btn btn-sm btn-ghost" onclick="setShortcutValue('toggle_punctuation_mode','',true);renderInputHabits()">清空</button>
+            </div>
+          </div>
+
+          <div class="shortcut-row">
+            <div class="sc-info">
+              <span class="sc-dot" style="background:#8b5cf6"></span>
+              <div>
+                <div class="sc-title">简 / 繁体输出切换</div>
+                <div class="sc-preview" id="scPreviewScript"></div>
+              </div>
+            </div>
+            <div class="sc-controls">
+              <input type="text" id="scToggleScript" class="sc-input" placeholder="未设置" oninput="setShortcutValue('toggle_script_mode', this.value)" />
+              <button class="btn btn-sm" id="recToggleScript" onclick="startShortcutRecord('toggle_script_mode','scToggleScript','recToggleScript')">录制</button>
+              <button class="btn btn-sm btn-ghost" onclick="setShortcutValue('toggle_script_mode','',true);renderInputHabits()">清空</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 3. SHUANGPIN & KEY MAPS ==================== -->
+    <section class="section" id="tab-keyboard">
+      <div class="seg-tabs" id="keyboardSubTabs">
+        <button class="seg-tab active" data-sub="sp" onclick="setKeyboardSubTab('sp')">双拼方案</button>
+        <button class="seg-tab" data-sub="num" onclick="setKeyboardSubTab('num')">数字映射</button>
+        <button class="seg-tab" data-sub="sym" onclick="setKeyboardSubTab('sym')">符号映射</button>
+      </div>
+
+      <!-- Sub: Shuangpin -->
+      <div id="kbPanel-sp" class="sub-panel">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">双拼键位图</div>
+              <div class="card-sub">点击任意键位可可视化自定义声母与韵母</div>
+            </div>
+            <div class="head-controls">
+              <select id="spSchemeSelect" onchange="onSchemeSelectChange()"></select>
+              <label class="inline-check">
+                <input type="checkbox" id="useCustomSp" onchange="toggleCustomSp()" />
+                <span>自定义</span>
+              </label>
+              <button class="btn btn-sm btn-soft" onclick="switchTab('resources');setResourceSubTab('schemes')">下载更多</button>
+            </div>
+          </div>
+          <div class="kb-visual" id="spKeyboard"></div>
+          <div id="spKeyEditor" class="inline-editor" style="display:none">
+            <strong id="spEditKeyLabel">按键 Q</strong>
+            <label>声母 <input type="text" id="spEditInit" style="width:76px" placeholder="空" /></label>
+            <label>韵母 <input type="text" id="spEditFinals" style="width:200px" placeholder="uai,ing" /></label>
+            <button class="btn btn-sm btn-primary" onclick="applySpKeyEdit()">更新</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">零声母双键</div>
+              <div class="card-sub">如 aa → a、ah → ang</div>
+            </div>
+            <div class="head-controls">
+              <input type="text" id="newZeroKey" placeholder="双键" style="width:76px" />
+              <input type="text" id="newZeroVal" placeholder="音节" style="width:86px" />
+              <button class="btn btn-sm" onclick="addZeroInitial()">添加</button>
+            </div>
+          </div>
+          <div class="chip-list" id="zeroInitialList"></div>
+        </div>
+      </div>
+
+      <!-- Sub: Numbers -->
+      <div id="kbPanel-num" class="sub-panel" style="display:none">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">字母键映射数字</div>
+              <div class="card-sub">无模式连打数字</div>
+            </div>
+            <div class="head-controls">
+              <div id="numberPresetBtns" class="btn-group"></div>
+              <label class="inline-switch-label">
+                <span>数字键直出</span>
+                <label class="switch"><input type="checkbox" id="allowLiteralDigits" onchange="CFG.allow_literal_digits=this.checked;markDirty();renderMaps()" /><span class="slider"></span></label>
+              </label>
+            </div>
+          </div>
+          <div class="add-bar">
+            <input type="text" id="newNumKey" maxlength="1" placeholder="按键 (如 q)" style="width:110px" />
+            <input type="text" id="newNumVal" maxlength="1" placeholder="数字 (如 1)" style="width:110px" />
+            <button class="btn btn-sm btn-primary" onclick="addNumberMap()">添加</button>
+          </div>
+          <div class="chip-list" id="numberMapList"></div>
+        </div>
+      </div>
+
+      <!-- Sub: Symbols -->
+      <div id="kbPanel-sym" class="sub-panel" style="display:none">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">符号映射表</div>
+              <div class="card-sub">单键映射单/多候选符号</div>
+            </div>
+            <div class="head-controls">
+              <div id="symbolPresetBtns" class="btn-group"></div>
+            </div>
+          </div>
+          <div class="add-bar">
+            <input type="text" id="newSymKey" placeholder="按键 (如 ;)" style="width:100px" />
+            <input type="text" id="newSymVals" placeholder="符号，空格分隔（如 ， 。 ？）" style="flex:1;min-width:180px" />
+            <button class="btn btn-sm btn-primary" onclick="addSymbolKey()">添加键位</button>
+          </div>
+          <table class="data-table">
+            <thead><tr><th style="width:76px">按键</th><th>候选符号</th><th style="width:170px">操作</th></tr></thead>
+            <tbody id="symbolTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 4. SMART & MEMORY ==================== -->
+    <section class="section" id="tab-smart">
+      <div class="seg-tabs" id="smartSubTabs">
+        <button class="seg-tab active" data-sub="ai" onclick="setSmartSubTab('ai')">AI 智能建议</button>
+        <button class="seg-tab" data-sub="typo" onclick="setSmartSubTab('typo')">纠错与模糊音</button>
+        <button class="seg-tab" data-sub="user" onclick="setSmartSubTab('user')">记忆与自造词</button>
+      </div>
+
+      <!-- Sub: Phase 3 AI -->
+      <div id="smartPanel-ai" class="sub-panel">
+        <div class="card ai-hero-card">
+          <div class="ai-hero-top">
+            <div class="ai-title-wrap">
+              <div class="ai-orb">✦</div>
+              <div>
+                <div class="card-title">端侧神经语言模型</div>
+                <div class="card-sub">13.3 MB 纯本地异步推理 · 零阻塞按键</div>
+              </div>
+            </div>
+            <div class="head-controls">
+              <span id="phase3AiBadge" class="status-pill muted">未下载</span>
+              <label class="switch">
+                <input type="checkbox" id="chkPhase3Enabled" onchange="savePhase3Ai()" />
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Visual Demo of Tab AI Suggestion -->
+          <div class="ai-visual-demo">
+            <div class="avd-pinyin">
+              <span class="avd-code">jin'tian'wan'shang'chi'shen'me</span>
+              <span class="avd-tab-pill"><kbd>Tab</kbd> ✦ 今天晚上吃什么</span>
+            </div>
+            <div class="avd-cands">
+              <span class="mc-item active">1. 今天晚上吃什么</span>
+              <span class="mc-item">2. 今天</span>
+              <span class="mc-item">3. 锦天</span>
+            </div>
+          </div>
+
+          <div class="ai-status-line" id="phase3AiStatusText">自动探测已下载模型</div>
+
+          <div class="ai-actions-row">
+            <button class="btn btn-sm btn-primary" id="btnGoPhase3Resource" onclick="downloadOrManagePhase3()">下载模型（13.3 MB）</button>
+            <button class="btn btn-sm btn-ghost" onclick="refreshPhase3Ai()">刷新状态</button>
+          </div>
+        </div>
+
+        <details class="card collapsible-card">
+          <summary class="collapsible-head">
+            <span class="card-title">高级 AI 选项</span>
+            <span class="chevron">⌄</span>
+          </summary>
+          <div class="collapsible-body">
+            <div class="field-row">
+              <div>
+                <div class="field-label">自定义 .znlm 模型路径</div>
+                <div class="field-hint">留空自动使用资源中心模型</div>
+              </div>
+              <div class="head-controls">
+                <input type="text" id="inpPhase3Model" placeholder="留空自动探测" style="width:280px;font-family:Consolas,monospace;font-size:12px" />
+                <button class="btn btn-sm" onclick="pickFileInto('inpPhase3Model','选择 .znlm 神经模型','all')">浏览</button>
+              </div>
+            </div>
+            <div class="field-row">
+              <div>
+                <div class="field-label">本地脱敏难例收集</div>
+                <div class="field-hint">写入 data/hard_examples.jsonl</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="chkPhase3CollectHard" onchange="savePhase3Ai()" />
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div style="display:flex;justify-content:flex-end;margin-top:10px">
+              <button class="btn btn-sm btn-primary" onclick="savePhase3Ai()">应用设置</button>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <!-- Sub: Typo & Fuzzy -->
+      <div id="smartPanel-typo" class="sub-panel" style="display:none">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">键盘纠错与模糊音</div>
+              <div class="card-sub">邻键误触、顺手颠倒及 zh/z、n/l、前后鼻音</div>
+            </div>
+          </div>
+          <div id="typoFields"></div>
+        </div>
+      </div>
+
+      <!-- Sub: User Model & Custom Words -->
+      <div id="smartPanel-user" class="sub-panel" style="display:none">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">多场景用户画像</div>
+              <div class="card-sub">按工作 / 游戏隔离记忆，或启用不落盘临时模式</div>
+            </div>
+            <button class="btn btn-sm" id="inMemoryProfileBtn" onclick="switchToInMemoryProfile()">纯内存临时模式</button>
+          </div>
+          <div id="userProfileModeRow" class="badge-row"></div>
+          <div class="add-bar">
+            <input type="text" id="switchProfilePathInput" placeholder="输入画像名或路径（如 work.json）" style="flex:1;min-width:220px" />
+            <label class="inline-check">
+              <input type="checkbox" id="savePrevProfileChk" checked />
+              <span>切换前保存</span>
+            </label>
+            <button class="btn btn-sm btn-primary" onclick="switchUserProfileFromInput()">切换 / 新建</button>
+          </div>
+          <div id="availableProfilesRow" class="chip-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">自造词典</div>
+              <div class="card-sub">热添加专名，立刻生效</div>
+            </div>
+            <button class="btn btn-sm btn-danger" onclick="resetUserProfile()">清空当前画像</button>
+          </div>
+          <div id="userStatsRow" class="badge-row"></div>
+          <div class="grid-2" style="margin-bottom:12px">
+            <div class="add-bar" style="margin:0">
+              <input type="text" id="addZhWord" placeholder="中文词" style="flex:1" />
+              <input type="text" id="addZhPy" placeholder="全拼空格隔开" style="flex:1.2" />
+              <button class="btn btn-sm btn-primary" onclick="addUserZh()">添加</button>
+            </div>
+            <div class="add-bar" style="margin:0">
+              <input type="text" id="addEnWord" placeholder="英文词" style="flex:1" />
+              <button class="btn btn-sm btn-primary" onclick="addUserEn()">添加</button>
+            </div>
+          </div>
+          <div id="userWordsView" class="chip-list"></div>
+        </div>
+
+        <details class="card collapsible-card">
+          <summary class="collapsible-head">
+            <span class="card-title">时间衰减权重参数</span>
+            <span class="chevron">⌄</span>
+          </summary>
+          <div class="collapsible-body">
+            <div id="userModelFields"></div>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <!-- ==================== 5. RESOURCE CENTER ==================== -->
+    <section class="section" id="tab-resources">
+      <!-- Resource Header + Compact Mirror Toggle -->
+      <div class="card resource-top-card">
+        <div class="resource-top-row">
+          <div id="packIndexStatsRow" class="badge-row" style="margin:0"></div>
+          <div class="head-controls">
+            <button class="btn btn-sm btn-soft" id="toggleMirrorBtn" onclick="toggleMirrorDrawer()">
+              <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="10" cy="10" r="7"/><path d="M3.5 10h13M10 3a11 11 0 0 1 0 14M10 3a11 11 0 0 0 0 14"/></svg>
+              <span id="mirrorPillLabel">GitHub 源</span>
+            </button>
+            <button class="btn btn-sm btn-primary" id="syncRemoteBtn" onclick="syncRemotePacks()">刷新云端清单</button>
+          </div>
+        </div>
+
+        <!-- Collapsible Mirror Configuration -->
+        <div id="mirrorDrawer" class="mirror-drawer" style="display:none">
+          <div class="mirror-row">
+            <span class="mirror-lbl">镜像预设</span>
+            <select id="mirrorPresetSelect" onchange="onMirrorPresetChange()">
+              <option value="github">GitHub 官方源（默认）</option>
+              <option value="jsdelivr">jsDelivr CDN（词库加速）</option>
+              <option value="proxy">GitHub 镜像代理前缀</option>
+              <option value="custom">完全自定义镜像源</option>
+            </select>
+            <label class="inline-check">
+              <input type="checkbox" id="mirrorFallbackChk" checked onchange="saveMirrorConfig(true)" />
+              <span>失败回退 GitHub</span>
+            </label>
+          </div>
+          <div id="mirrorProxyRow" class="mirror-row" style="display:none">
+            <span class="mirror-lbl">代理前缀</span>
+            <input type="text" id="mirrorProxyInput" placeholder="https://gh-proxy.com/" style="flex:1" onchange="saveMirrorConfig(true)" />
+          </div>
+          <div id="mirrorCustomRows" style="display:none;flex-direction:column;gap:8px">
+            <div class="mirror-row">
+              <span class="mirror-lbl">Raw 地址</span>
+              <input type="text" id="mirrorRawInput" placeholder="https://mirror.example.com/zime-packs/main" style="flex:1" onchange="saveMirrorConfig(true)" />
+            </div>
+            <div class="mirror-row">
+              <span class="mirror-lbl">Release 地址</span>
+              <input type="text" id="mirrorReleaseInput" placeholder="https://mirror.example.com/zime-packs/releases" style="flex:1" onchange="saveMirrorConfig(true)" />
+            </div>
+          </div>
+          <div id="mirrorEffectiveHint" class="mirror-hint"></div>
+        </div>
+
+        <!-- Sub-category Navigation -->
+        <div class="seg-tabs" id="packsSubTabs" style="margin-top:12px">
+          <button class="seg-tab active" data-sub="core" onclick="setResourceSubTab('core')">核心词库</button>
+          <button class="seg-tab" data-sub="models" onclick="setResourceSubTab('models')">语言与 AI 模型</button>
+          <button class="seg-tab" data-sub="schemes" onclick="setResourceSubTab('schemes')">双拼 / 映射 / 布局</button>
+          <button class="seg-tab" data-sub="domains" onclick="setResourceSubTab('domains')">领域词典</button>
+          <button class="seg-tab" data-sub="games" onclick="setResourceSubTab('games')">游戏黑话</button>
+          <button class="seg-tab" data-sub="mounted" onclick="setResourceSubTab('mounted')">已挂载与本地</button>
+        </div>
+      </div>
+
+      <!-- Sub: Core Dicts -->
+      <div id="packsPanel-core" class="sub-panel">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">基础中英文词库</div>
+              <div class="card-sub">带云朵标识的项目需点击下载，完成后自动生效</div>
+            </div>
+            <button class="btn btn-sm btn-primary" id="btnOneClickStarter" onclick="downloadRecommendedStarter()">一键安装推荐基础包</button>
+          </div>
+          <div id="catalogBaseDictsList" class="res-list"></div>
+        </div>
+      </div>
+
+      <!-- Sub: Models & AI -->
+      <div id="packsPanel-models" class="sub-panel" style="display:none">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">语言模型与端侧 AI</div>
+              <div class="card-sub">显著提升整句准确度、多音字消歧与 Tab ✦ 智能建议</div>
+            </div>
+          </div>
+          <div id="catalogNgramList" class="res-list"></div>
+        </div>
+      </div>
+
+      <!-- Sub: Schemes, Mappings, Layouts -->
+      <div id="packsPanel-schemes" class="sub-panel" style="display:none">
+        <div class="card">
+          <div class="card-head"><div class="card-title">双拼键位方案</div></div>
+          <div id="catalogShuangpinList" class="res-list"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><div class="card-title">数字、符号与 Emoji 映射</div></div>
+          <div id="catalogMappingsList" class="res-list"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><div class="card-title">空间键盘布局</div></div>
+          <div id="catalogLayoutsList" class="res-list"></div>
+        </div>
+      </div>
+
+      <!-- Sub: Domains -->
+      <div id="packsPanel-domains" class="sub-panel" style="display:none">
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title">专业与生活领域词典</div>
+            <input type="text" id="domainSearchInput" class="search-input" placeholder="搜索领域、示例词..." oninput="renderDictPacks()" />
+          </div>
+          <div id="catalogDomainsList" class="res-list"></div>
+        </div>
+      </div>
+
+      <!-- Sub: Games -->
+      <div id="packsPanel-games" class="sub-panel" style="display:none">
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title">游戏词典与黑话</div>
+            <input type="text" id="gameSearchInput" class="search-input" placeholder="搜索游戏名、品类..." oninput="renderDictPacks()" />
+          </div>
+          <div id="catalogGamesList" class="res-list"></div>
+        </div>
+      </div>
+
+      <!-- Sub: Mounted & Local -->
+      <div id="packsPanel-mounted" class="sub-panel" style="display:none">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">已挂载词典包</div>
+              <div class="card-sub">支持独立开关、权重调节、更新与卸载</div>
+            </div>
+            <button class="btn btn-sm" id="reloadPacksBtn" onclick="reloadAllPacks(false)">全部热重载</button>
+          </div>
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>词典包</th>
+                <th style="width:160px">词条</th>
+                <th style="width:92px">Boost</th>
+                <th style="width:56px">启用</th>
+                <th style="width:165px">操作</th>
+              </tr>
+            </thead>
+            <tbody id="loadedPacksBody"></tbody>
+          </table>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">手动导入本地文件（免下载）</div>
+              <div class="card-sub">直接指定本机 .tsv / .dict.yaml / .bin 文件</div>
+            </div>
+          </div>
+          <div class="local-import-grid">
+            <div class="local-row">
+              <span>中文词库</span>
+              <input type="text" id="localZhDictInput" placeholder="本地 .tsv / .dict.yaml" />
+              <button class="btn btn-sm" onclick="pickFileInto('localZhDictInput','选择本地中文基础词库','dict')">浏览</button>
+              <button class="btn btn-sm btn-primary" onclick="addLocalBaseDict('zh','localZhDictInput')">添加</button>
+            </div>
+            <div class="local-row">
+              <span>英文词库</span>
+              <input type="text" id="localEnDictInput" placeholder="本地 .tsv / .txt" />
+              <button class="btn btn-sm" onclick="pickFileInto('localEnDictInput','选择本地英文基础词库','dict')">浏览</button>
+              <button class="btn btn-sm btn-primary" onclick="addLocalBaseDict('en','localEnDictInput')">添加</button>
+            </div>
+            <div class="local-row">
+              <span>词级 3-gram</span>
+              <input type="text" id="localLmBinInput" placeholder="本地 zh_trigram.bin" />
+              <button class="btn btn-sm" onclick="pickFileInto('localLmBinInput','选择本地词级 3-gram 模型','ngram')">浏览</button>
+              <button class="btn btn-sm btn-primary" onclick="setLocalNgram('lm_bin','localLmBinInput')">应用</button>
+            </div>
+            <div class="local-row">
+              <span>字级 3-gram</span>
+              <input type="text" id="localCharLmBinInput" placeholder="本地 zh_char_trigram.bin" />
+              <button class="btn btn-sm" onclick="pickFileInto('localCharLmBinInput','选择本地字级 3-gram 模型','ngram')">浏览</button>
+              <button class="btn btn-sm btn-primary" onclick="setLocalNgram('char_lm_bin','localCharLmBinInput')">应用</button>
+            </div>
+            <div class="local-row">
+              <span>自定义词包</span>
+              <input type="text" id="customPackId" placeholder="包 ID" style="max-width:120px" />
+              <input type="text" id="customPackPath" placeholder="本地路径或仓库路径" />
+              <button class="btn btn-sm" onclick="pickFileInto('customPackPath','选择本地词典包文件','dict')">浏览</button>
+              <input type="number" id="customPackBoost" step="0.1" value="3.6" style="max-width:68px" title="Boost" />
+              <button class="btn btn-sm btn-primary" onclick="mountCustomPack()">挂载</button>
+            </div>
+          </div>
+        </div>
+
+        <details class="card collapsible-card">
+          <summary class="collapsible-head">
+            <span class="card-title">示例包与外部词包全局参数</span>
+            <span class="chevron">⌄</span>
+          </summary>
+          <div class="collapsible-body">
+            <div id="dictPacksGlobalFields" style="margin-bottom:14px"></div>
+            <div id="catalogDemosList" class="res-list"></div>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <!-- ==================== 6. DOWNLOAD MANAGER (FULL PAGE) ==================== -->
+    <section class="section" id="tab-downloads">
+      <!-- 4-Card Telemetry Dashboard -->
+      <div class="dl-metrics-grid">
+        <div class="dl-metric-card speed-card">
+          <div class="dl-metric-head">
+            <span class="dl-metric-label">实时速度</span>
+            <span class="dl-metric-sub" id="dlMetricPeak">峰值 --</span>
+          </div>
+          <div class="dl-metric-val mono" id="dlMetricSpeed">0 B/s</div>
+          <svg class="dl-sparkline" id="dlSparkline" viewBox="0 0 200 36" preserveAspectRatio="none"></svg>
+        </div>
+
+        <div class="dl-metric-card">
+          <div class="dl-metric-head">
+            <span class="dl-metric-label">总体进度</span>
+            <span class="dl-metric-sub" id="dlMetricBytes">0 B</span>
+          </div>
+          <div class="dl-metric-val mono" id="dlMetricPct">--</div>
+          <div class="dl-overall-bar"><div class="dl-overall-fill" id="dlOverallFill" style="width:0%"></div></div>
+        </div>
+
+        <div class="dl-metric-card">
+          <div class="dl-metric-head">
+            <span class="dl-metric-label">下载队列</span>
+            <span class="dl-metric-sub" id="dlMetricDoneCount">已完成 0</span>
+          </div>
+          <div class="dl-metric-val mono" id="dlMetricQueue">空闲</div>
+          <div class="dl-metric-foot" id="dlMetricQueueSub">最多 2 项并行下载</div>
+        </div>
+
+        <div class="dl-metric-card">
+          <div class="dl-metric-head">
+            <span class="dl-metric-label">预计剩余</span>
+            <span class="dl-metric-sub" id="dlMetricMirror">默认镜像</span>
+          </div>
+          <div class="dl-metric-val mono" id="dlMetricEta">--</div>
+          <div class="dl-metric-foot" id="dlMetricEtaSub">等待下载任务</div>
+        </div>
+      </div>
+
+      <!-- Toolbar -->
+      <div class="dl-toolbar">
+        <div class="seg-tabs" id="dlFilterTabs">
+          <button class="seg-tab active" data-filter="all" onclick="setDownloadFilter('all')">全部</button>
+          <button class="seg-tab" data-filter="active" onclick="setDownloadFilter('active')">进行中与队列</button>
+          <button class="seg-tab" data-filter="done" onclick="setDownloadFilter('done')">已完成</button>
+          <button class="seg-tab" data-filter="error" onclick="setDownloadFilter('error')">异常 / 取消</button>
+        </div>
+        <div class="head-controls">
+          <button class="btn btn-sm btn-danger" id="btnCancelAllDl" style="display:none" onclick="cancelAllDownloads()">全部取消</button>
+          <button class="btn btn-sm" id="btnClearFinishedDl" onclick="clearFinishedDownloads()">清除已结束</button>
+          <button class="btn btn-sm btn-soft" onclick="switchTab('resources')">去资源中心</button>
+        </div>
+      </div>
+
+      <!-- Active & Queued Section -->
+      <div id="dlActiveSection" class="dl-group" style="display:none">
+        <div class="section-kicker" id="dlActiveHeading">正在下载与队列</div>
+        <div id="dlActiveList" class="dl-task-list"></div>
+      </div>
+
+      <!-- History Section -->
+      <div id="dlHistorySection" class="dl-group" style="display:none">
+        <div class="section-kicker" id="dlHistoryHeading">下载记录</div>
+        <div id="dlHistoryList" class="dl-task-list"></div>
+      </div>
+
+      <!-- Empty State -->
+      <div id="dlEmptyState" class="empty-card">
+        <div class="empty-ico">
+          <svg viewBox="0 0 48 48" width="44" height="44" fill="none" stroke="currentColor" stroke-width="2.2">
+            <circle cx="24" cy="24" r="18" stroke-dasharray="4 4" opacity="0.45"/>
+            <path d="M24 14v15M18 23l6 6 6-6M16 34h16" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div class="empty-title">当前没有下载任务</div>
+        <div class="empty-sub">在资源中心下载词库、语言模型或双拼方案时，进度与速度将实时显示在此</div>
+        <button class="btn btn-primary" onclick="switchTab('resources')">浏览资源中心</button>
+      </div>
+    </section>
+
+    <!-- ==================== 7. MIXED CHANNELS & DECODER ==================== -->
+    <section class="section" id="tab-engine">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="card-title">六大无模式混输通道</div>
+            <div class="card-sub">自由组合输入方式，调节权重与边偏置</div>
+          </div>
+          <div class="btn-group">
+            <button class="btn btn-sm" id="chPreset-all" onclick="channelPreset('all')">全部开启</button>
+            <button class="btn btn-sm" id="chPreset-sp" onclick="channelPreset('sp')">双拼+符号</button>
+            <button class="btn btn-sm" id="chPreset-qp" onclick="channelPreset('qp')">全拼+英文</button>
+          </div>
+        </div>
+        <div class="grid-2" id="channelsGrid"></div>
+      </div>
+
+      <details class="card collapsible-card" open>
+        <summary class="collapsible-head">
+          <div>
+            <span class="card-title">解码器核心参数</span>
+            <span class="chip-muted" style="margin-left:8px">专业调节</span>
+          </div>
+          <span class="chevron">⌄</span>
+        </summary>
+        <div class="collapsible-body">
+          <div id="decoderFields"></div>
+        </div>
+      </details>
+    </section>
+
+    <!-- ==================== 8. CONTEXT & SPATIAL ==================== -->
+    <section class="section" id="tab-context">
+      <div class="seg-tabs" id="contextSubTabs">
+        <button class="seg-tab active" data-sub="ctx" onclick="setContextSubTab('ctx')">上下文感知与日志</button>
+        <button class="seg-tab" data-sub="spatial" onclick="setContextSubTab('spatial')">空间模型与软键盘</button>
+      </div>
+
+      <!-- Sub: Context & Logs -->
+      <div id="ctxPanel-ctx" class="sub-panel">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">实时上下文状态</div>
+              <div class="card-sub">融合光标前后文与屏幕可见热词</div>
+            </div>
+            <button class="btn btn-sm btn-danger" onclick="clearLiveContext()">清空缓存</button>
+          </div>
+          <div id="contextStatsRow" class="badge-row"></div>
+          <div id="contextHotwordsRow" class="chip-list" style="margin-bottom:12px"></div>
+          <details class="inner-collapsible">
+            <summary>上下文增益与窗口参数</summary>
+            <div id="contextFields" style="margin-top:8px"></div>
+          </details>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title">上下文模拟测试</div>
+            <div class="btn-group">
+              <button class="btn btn-sm" onclick="applyManualContext()">注入引擎</button>
+              <button class="btn btn-sm btn-primary" onclick="runSandbox()">沙盒测试</button>
+            </div>
+          </div>
+          <div class="grid-2" style="margin-bottom:8px">
+            <input type="text" id="ctxLeftInput" placeholder="上文（如：我今天去）" />
+            <input type="text" id="ctxRightInput" placeholder="下文（如：吃饭）" />
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px">
+            <input type="text" id="ctxHotwordsInput" placeholder="热词（空格分隔，如：Conformer 叶文洁）" />
+            <textarea id="ctxPageTextInput" rows="2" placeholder="页面文本（自动索引专名与代码词）"></textarea>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">实时运行日志</div>
+              <div class="card-sub" id="logPathLabel">logs/zime.log</div>
+            </div>
+            <div class="head-controls">
+              <label class="inline-check"><input type="checkbox" id="autoRefreshLog" checked /> <span>自动刷新</span></label>
+              <button class="btn btn-sm" onclick="refreshLogs()">刷新</button>
+              <button class="btn btn-sm btn-danger" onclick="clearLogs()">清空</button>
+            </div>
+          </div>
+          <pre id="liveLogBox" class="log-console">加载中...</pre>
+        </div>
+      </div>
+
+      <!-- Sub: Spatial & Soft Keyboard -->
+      <div id="ctxPanel-spatial" class="sub-panel" style="display:none">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">空间键盘布局</div>
+              <div class="card-sub">点击画布测试归一化坐标 @(x, y) 纠错</div>
+            </div>
+            <div class="head-controls">
+              <select id="layoutSelect" onchange="onLayoutSelectChange()"></select>
+              <label class="inline-check"><input type="checkbox" id="useCustomLayout" onchange="toggleCustomLayout()" /> <span>自定义</span></label>
+              <button class="btn btn-sm btn-soft" onclick="openSoftKb()">软键盘</button>
+            </div>
+          </div>
+          <div class="spatial-canvas-wrap" id="spatialWrap" onclick="onSpatialPreviewClick(event)">
+            <svg id="spatialSvg" viewBox="0 0 1000 320" preserveAspectRatio="none"></svg>
+          </div>
+          <div class="spatial-foot">
+            <span id="spatialCoordHint">点击任意键位将坐标输入底部测试栏</span>
+            <span id="spatialUnitInfo"></span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><div class="card-title">高斯空间概率参数</div></div>
+          <div id="spatialFields"></div>
+        </div>
+
+        <div class="card" id="customLayoutCard" style="display:none">
+          <div class="card-head">
+            <div class="card-title">自定义按键几何坐标</div>
+            <div class="head-controls">
+              <label style="font-size:12px">unit_x <input type="number" step="0.01" id="clUnitX" style="width:72px" onchange="syncCustomLayoutMeta()" /></label>
+              <label style="font-size:12px">unit_y <input type="number" step="0.01" id="clUnitY" style="width:72px" onchange="syncCustomLayoutMeta()" /></label>
+              <button class="btn btn-sm" onclick="addCustomKey()">+ 按键</button>
+            </div>
+          </div>
+          <div style="max-height:260px;overflow-y:auto">
+            <table class="data-table">
+              <thead><tr><th>键</th><th>x</th><th>y</th><th>width</th><th>height</th><th></th></tr></thead>
+              <tbody id="customLayoutBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 9. SYSTEM & STORAGE ==================== -->
+    <section class="section" id="tab-system">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="card-title">数据目录与存储位置</div>
+            <div class="card-sub">程序与用户数据完全分离，切换目录不删旧文件</div>
+          </div>
+        </div>
+        <div id="dirPathsRow" class="badge-row"></div>
+        <div class="add-bar">
+          <input type="text" id="userDataDirInput" placeholder="用户数据目录路径" style="flex:1;min-width:260px" />
+          <button class="btn btn-sm" onclick="pickFolderInto('userDataDirInput','选择 ZIME 用户数据目录')">浏览目录</button>
+          <button class="btn btn-sm btn-primary" onclick="changeUserDataDir()">切换目录</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="card-title">词库与语言模型路径</div>
+            <div class="card-sub">修改后失焦自动生效</div>
+          </div>
+          <button class="btn btn-sm" onclick="saveConfig(true)">立即重载</button>
+        </div>
+        <div id="statsRow" class="badge-row"></div>
+        <div id="dictFields"></div>
+      </div>
+
+      <details class="card collapsible-card">
+        <summary class="collapsible-head">
+          <span class="card-title">完整 JSON 配置（导入 / 导出）</span>
+          <span class="chevron">⌄</span>
+        </summary>
+        <div class="collapsible-body">
+          <div class="head-controls" style="justify-content:flex-end;margin-bottom:8px">
+            <button class="btn btn-sm" onclick="refreshRawJson()">同步表单</button>
+            <button class="btn btn-sm btn-primary" onclick="applyRawJson()">应用 JSON</button>
+          </div>
+          <textarea id="rawJsonBox" rows="13" class="json-editor"></textarea>
+        </div>
+      </details>
+
+      <div class="card danger-zone-card">
+        <div>
+          <div class="card-title" style="color:var(--danger)">恢复初始空白状态</div>
+          <div class="card-sub">清空配置但保留已下载的本地 packs 文件</div>
+        </div>
+        <button class="btn btn-danger" onclick="resetDefaults()">清空配置</button>
+      </div>
+    </section>
+
+  </div>
+
+  <!-- ==================== FLOATING DOWNLOAD PROGRESS PILL ==================== -->
+  <div id="floatingDownloadDock" class="float-dl" style="display:none" role="button" tabindex="0" onclick="openDownloadCenterFromDock()" title="点击查看完整下载队列与速率详情">
+    <div class="float-dl-ring">
+      <svg viewBox="0 0 40 40" width="40" height="40">
+        <circle class="ring-bg" cx="20" cy="20" r="16" />
+        <circle class="ring-fg" id="floatDlRingFg" cx="20" cy="20" r="16" stroke-dasharray="100.53" stroke-dashoffset="100.53" />
+      </svg>
+      <span class="float-dl-pct" id="floatDlPct">0%</span>
+    </div>
+    <div class="float-dl-body">
+      <div class="float-dl-top">
+        <span class="float-dl-title" id="floatDlTitle">正在下载...</span>
+        <span class="float-dl-queue" id="floatDlQueueBadge" style="display:none">+0 队列</span>
+      </div>
+      <div class="float-dl-bar"><div class="float-dl-fill" id="floatDlBarFill" style="width:0%"></div></div>
+      <div class="float-dl-meta">
+        <span id="floatDlSpeed">0 B/s</span>
+        <span class="meta-sep">·</span>
+        <span id="floatDlEta">计算中</span>
+      </div>
+    </div>
+    <button class="float-dl-close" id="floatDlCloseBtn" style="display:none" onclick="dismissFloatingDock(event)" title="隐藏提示">×</button>
+    <div class="float-dl-chevron" id="floatDlChevron">›</div>
+  </div>
+
+  <!-- ==================== LIVE DECODE SANDBOX ==================== -->
+  <div class="sandbox" id="sandboxBar">
+    <div class="sandbox-row">
+      <span class="sandbox-badge">试打测试</span>
+      <input type="text" id="sandboxInput" class="sandbox-input" placeholder="输入拼音、双拼、英文或点击空间键盘试打..." oninput="runSandbox()" />
+      <button class="btn btn-xs btn-ghost" onclick="setSandboxSample('nihcnnizdzoufmem')">混输示例</button>
+      <button class="btn btn-xs btn-ghost" onclick="setSandboxSample('ni@(0.515,0.50)c')">坐标示例</button>
+    </div>
+    <div class="sandbox-results" id="sandboxResults"></div>
+  </div>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script src="/assets/app.js"></script>
+</body>
+</html>

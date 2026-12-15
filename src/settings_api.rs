@@ -13,7 +13,7 @@ use crate::icon;
 use crate::logger;
 use crate::packs;
 use crate::runtime::SharedRuntime;
-use crate::settings_html::SETTINGS_HTML;
+use crate::settings_html::{SETTINGS_CSS, SETTINGS_HTML, SETTINGS_JS};
 
 /// Platform-specific UI hooks injected by the host frontend (e.g. `zime4windows` supplies
 /// Win32 soft-keyboard toggle and COM `IFileOpenDialog` file/folder pickers).
@@ -117,6 +117,12 @@ fn handle_http(
         ("GET", "/") | ("GET", "/index.html") => {
             write_response(&mut stream, "200 OK", "text/html; charset=utf-8", SETTINGS_HTML.as_bytes());
         }
+        ("GET", "/assets/styles.css") => {
+            write_response(&mut stream, "200 OK", "text/css; charset=utf-8", SETTINGS_CSS.as_bytes());
+        }
+        ("GET", "/assets/app.js") => {
+            write_response(&mut stream, "200 OK", "application/javascript; charset=utf-8", SETTINGS_JS.as_bytes());
+        }
         ("GET", "/favicon.ico") => {
             static FAVICON_ICO: OnceLock<Vec<u8>> = OnceLock::new();
             let bytes = FAVICON_ICO.get_or_init(|| icon::render_zime_ico_bytes(false));
@@ -213,9 +219,21 @@ fn handle_http(
                     crate::phase3_ai::DEFAULT_NLM_VOCAB_REL,
                     force,
                 )?;
+                packs::mark_download_applying(
+                    &packs_root,
+                    crate::phase3_ai::DEFAULT_NLM_MODEL_REL,
+                    "正在加载神经模型...",
+                );
                 let catalog = packs::load_manifest_catalog(&packs_root);
                 let mut mgr = engine.lock().map_err(|_| "lock error".to_string())?;
-                mgr.reload_ai_model(auto_enable)?;
+                let reload_res = mgr.reload_ai_model(auto_enable);
+                packs::finish_download_apply(
+                    &packs_root,
+                    crate::phase3_ai::DEFAULT_NLM_MODEL_REL,
+                    reload_res.is_ok(),
+                    if reload_res.is_ok() { "下载并启用完成" } else { "模型加载失败" },
+                );
+                reload_res?;
                 Ok((
                     model_path.to_string_lossy().to_string(),
                     vocab_path.to_string_lossy().to_string(),
@@ -299,6 +317,12 @@ fn handle_http(
                         .and_then(|x| x.as_bool())
                     {
                         mgr.set_numpad_decimal_always_english(v);
+                    }
+                    if let Some(v) = parsed
+                        .get("period_after_digit_english")
+                        .and_then(|x| x.as_bool())
+                    {
+                        mgr.set_period_after_digit_english(v);
                     }
                     if let Some(v) = parsed
                         .get("inline_setting_candidates")
@@ -516,15 +540,56 @@ fn handle_http(
                 ),
             }
         }
-        ("GET", "/api/packs/progress") => {
-            write_json(
-                &mut stream,
-                "200 OK",
-                &serde_json::json!({
-                    "ok": true,
-                    "downloads": packs::current_download_progress(),
-                }),
-            );
+        ("GET", "/api/packs/progress") | ("GET", "/api/downloads") => {
+            let mut snap = packs::download_progress_snapshot();
+            if let Some(obj) = snap.as_object_mut() {
+                obj.insert("ok".to_string(), serde_json::json!(true));
+            }
+            write_json(&mut stream, "200 OK", &snap);
+        }
+        ("POST", "/api/downloads/cancel") => {
+            let parsed: serde_json::Value = serde_json::from_str(&body_str).unwrap_or_default();
+            let cancel_all = parsed.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+            let cancelled_count = if cancel_all {
+                packs::cancel_all_downloads()
+            } else {
+                let target = parsed
+                    .get("id")
+                    .or_else(|| parsed.get("key"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                usize::from(packs::cancel_download(target))
+            };
+            let mut snap = packs::download_progress_snapshot();
+            if let Some(obj) = snap.as_object_mut() {
+                obj.insert("ok".to_string(), serde_json::json!(true));
+                obj.insert("cancelled".to_string(), serde_json::json!(cancelled_count));
+            }
+            write_json(&mut stream, "200 OK", &snap);
+        }
+        ("POST", "/api/downloads/clear") => {
+            let removed = packs::clear_finished_downloads();
+            let mut snap = packs::download_progress_snapshot();
+            if let Some(obj) = snap.as_object_mut() {
+                obj.insert("ok".to_string(), serde_json::json!(true));
+                obj.insert("removed".to_string(), serde_json::json!(removed));
+            }
+            write_json(&mut stream, "200 OK", &snap);
+        }
+        ("POST", "/api/downloads/remove") => {
+            let parsed: serde_json::Value = serde_json::from_str(&body_str).unwrap_or_default();
+            let target = parsed
+                .get("id")
+                .or_else(|| parsed.get("key"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let removed = packs::remove_download_record(target);
+            let mut snap = packs::download_progress_snapshot();
+            if let Some(obj) = snap.as_object_mut() {
+                obj.insert("ok".to_string(), serde_json::json!(true));
+                obj.insert("removed".to_string(), serde_json::json!(removed));
+            }
+            write_json(&mut stream, "200 OK", &snap);
         }
         ("GET", "/api/mirror") => {
             let cfg = packs::get_mirror_config();
@@ -930,9 +995,19 @@ fn handle_http(
                 .and_then(|packs_root| {
                     if enable && !rel_path.is_empty() {
                         let _ = packs::ensure_remote_file(&packs_root, rel_path, force)?;
+                        packs::mark_download_applying(&packs_root, rel_path, "正在编译并重载词库...");
                     }
                     let mut mgr = engine.lock().map_err(|_| "lock error".to_string())?;
-                    mgr.toggle_base_dict_pack(rel_path, kind, enable, false)?;
+                    let res = mgr.toggle_base_dict_pack(rel_path, kind, enable, false);
+                    if enable && !rel_path.is_empty() {
+                        packs::finish_download_apply(
+                            &packs_root,
+                            rel_path,
+                            res.is_ok(),
+                            if res.is_ok() { "下载并生效完成" } else { "词库加载失败" },
+                        );
+                    }
+                    res?;
                     Ok((mgr.config().clone(), mgr.engine_stats(), mgr.packs_presets(), mgr.packs_catalog()))
                 });
             match res {
@@ -961,9 +1036,19 @@ fn handle_http(
                 .and_then(|packs_root| {
                     if enable && !rel_path.is_empty() {
                         let _ = packs::ensure_remote_file(&packs_root, rel_path, force)?;
+                        packs::mark_download_applying(&packs_root, rel_path, "正在加载语言模型...");
                     }
                     let mut mgr = engine.lock().map_err(|_| "lock error".to_string())?;
-                    mgr.configure_ngram_pack(rel_path, slot, enable, false)?;
+                    let res = mgr.configure_ngram_pack(rel_path, slot, enable, false);
+                    if enable && !rel_path.is_empty() {
+                        packs::finish_download_apply(
+                            &packs_root,
+                            rel_path,
+                            res.is_ok(),
+                            if res.is_ok() { "下载并加载完成" } else { "模型加载失败" },
+                        );
+                    }
+                    res?;
                     Ok((mgr.config().clone(), mgr.engine_stats(), mgr.packs_presets(), mgr.packs_catalog()))
                 });
             match res {
@@ -994,8 +1079,20 @@ fn handle_http(
                 .map(|mgr| mgr.packs_root())
                 .and_then(|packs_root| {
                     packs::predownload_pack_and_extends(&packs_root, id, path, include_extends)?;
+                    if !path.is_empty() {
+                        packs::mark_download_applying(&packs_root, path, "正在热挂载词典包...");
+                    }
                     let mut mgr = engine.lock().map_err(|_| "lock error".to_string())?;
-                    let packs = mgr.load_dict_pack_with_extends(id, path, boost, include_extends)?;
+                    let res = mgr.load_dict_pack_with_extends(id, path, boost, include_extends);
+                    if !path.is_empty() {
+                        packs::finish_download_apply(
+                            &packs_root,
+                            path,
+                            res.is_ok(),
+                            if res.is_ok() { "下载并挂载完成" } else { "挂载失败" },
+                        );
+                    }
+                    let packs = res?;
                     Ok((packs, mgr.config().clone(), mgr.engine_stats(), mgr.packs_catalog()))
                 });
             match res {
@@ -1202,9 +1299,15 @@ fn handle_http(
 
 fn settings_ui_hash() -> String {
     let mut h: u64 = 0xcbf29ce484222325;
-    for &b in SETTINGS_HTML.as_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
+    for chunk in [
+        SETTINGS_HTML.as_bytes(),
+        SETTINGS_CSS.as_bytes(),
+        SETTINGS_JS.as_bytes(),
+    ] {
+        for &b in chunk {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
     }
     format!("{:016x}", h)
 }
@@ -1216,6 +1319,7 @@ fn input_state_snapshot(engine: &SharedRuntime) -> serde_json::Value {
             "ok": true,
             "punctuation_mode": inp.punctuation_mode,
             "numpad_decimal_always_english": inp.numpad_decimal_always_english,
+            "period_after_digit_english": inp.period_after_digit_english,
             "script_mode": inp.script_mode,
             "inline_setting_candidates": inp.inline_setting_candidates,
             "passthrough": mgr.is_passthrough(),
@@ -1260,6 +1364,12 @@ fn handle_sse_stream(mut stream: TcpStream, engine: SharedRuntime) {
     if !write_sse_event(&mut stream, "input_state", &init_state) {
         return;
     }
+    let init_dl = packs::download_progress_snapshot();
+    if init_dl["downloads"].as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+        if !write_sse_event(&mut stream, "download_progress", &init_dl) {
+            return;
+        }
+    }
 
     let heartbeat = Duration::from_secs(25);
     loop {
@@ -1302,6 +1412,7 @@ fn handle_sse_stream(mut stream: TcpStream, engine: SharedRuntime) {
                             "input_state": {
                                 "punctuation_mode": inp.punctuation_mode,
                                 "numpad_decimal_always_english": inp.numpad_decimal_always_english,
+                                "period_after_digit_english": inp.period_after_digit_english,
                                 "script_mode": inp.script_mode,
                                 "inline_setting_candidates": inp.inline_setting_candidates,
                                 "passthrough": mgr.is_passthrough(),
@@ -1324,6 +1435,7 @@ fn handle_sse_stream(mut stream: TcpStream, engine: SharedRuntime) {
                             "input_state": {
                                 "punctuation_mode": inp.punctuation_mode,
                                 "numpad_decimal_always_english": inp.numpad_decimal_always_english,
+                                "period_after_digit_english": inp.period_after_digit_english,
                                 "script_mode": inp.script_mode,
                                 "inline_setting_candidates": inp.inline_setting_candidates,
                                 "passthrough": mgr.is_passthrough(),
@@ -1366,9 +1478,7 @@ fn handle_sse_stream(mut stream: TcpStream, engine: SharedRuntime) {
                     }
                 }
                 if need_progress {
-                    let payload = serde_json::json!({
-                        "downloads": packs::current_download_progress(),
-                    });
+                    let payload = packs::download_progress_snapshot();
                     if !write_sse_event(&mut stream, "download_progress", &payload) {
                         break;
                     }
@@ -1485,6 +1595,11 @@ mod tests {
             "got {}",
             data0
         );
+        assert!(
+            data0.contains("\"period_after_digit_english\":true"),
+            "got {}",
+            data0
+        );
 
         // 2. Toggling punctuation mode pushes an immediate real-time frame (no polling!)
         {
@@ -1540,6 +1655,11 @@ mod tests {
     fn test_settings_favicon_routes() {
         assert!(SETTINGS_HTML.contains(r#"href="/favicon.ico""#));
         assert!(SETTINGS_HTML.contains(r#"href="/favicon.svg""#));
+        assert!(SETTINGS_HTML.contains(r#"href="/assets/styles.css""#));
+        assert!(SETTINGS_HTML.contains(r#"src="/assets/app.js""#));
+        assert!(SETTINGS_HTML.contains("ZIME 输入法设置"));
+        assert!(!SETTINGS_CSS.is_empty());
+        assert!(!SETTINGS_JS.is_empty());
 
         let ico = icon::render_zime_ico_bytes(false);
         // ICO header: reserved=0, type=1 (icon), count=4 (16/32/48/64)

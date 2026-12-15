@@ -202,6 +202,10 @@ pub struct ZimeRuntime {
     paired_punct_open: HashMap<char, bool>,
     last_paired_punct_key: Option<char>,
     rolling_left: String,
+    /// Exact trailing characters immediately before the caret (preserving spaces/newlines, unlike
+    /// `rolling_left` which trims trailing whitespace for N-gram/AI context). Used for smart
+    /// punctuation such as emitting ASCII `.` immediately after a digit.
+    immediate_left_tail: String,
     /// Cross-sentence sliding window of the latest ~50 committed characters (preserved across
     /// idle `Enter` sends in chat apps and focus bounces; expires after `RECENT_COMMITTED_TTL`).
     recent_committed: String,
@@ -392,6 +396,7 @@ impl ZimeRuntime {
             paired_punct_open: HashMap::new(),
             last_paired_punct_key: None,
             rolling_left: String::new(),
+            immediate_left_tail: String::new(),
             recent_committed: String::new(),
             last_commit_time: Instant::now() - RECENT_COMMITTED_TTL,
             active_right_context: String::new(),
@@ -1157,6 +1162,7 @@ impl ZimeRuntime {
             }
             self.clear_composition();
             self.rolling_left.clear();
+            self.immediate_left_tail.clear();
             self.active_right_context.clear();
             self.paired_punct_open.clear();
             self.last_paired_punct_key = None;
@@ -1171,6 +1177,7 @@ impl ZimeRuntime {
             self.log_comp_interrupt("focus_out");
         }
         self.clear_composition();
+        self.immediate_left_tail.clear();
         self.paired_punct_open.clear();
         self.last_paired_punct_key = None;
         self.user_store.flush_if_dirty();
@@ -1182,14 +1189,37 @@ impl ZimeRuntime {
             self.log_comp_interrupt("reset");
         }
         self.clear_composition();
+        self.immediate_left_tail.clear();
         self.paired_punct_open.clear();
         self.last_paired_punct_key = None;
     }
 
+    fn set_immediate_left_tail(&mut self, text: &str) {
+        let chars: Vec<char> = text.chars().collect();
+        let start = chars.len().saturating_sub(16);
+        self.immediate_left_tail = chars[start..].iter().collect();
+    }
+
+    fn push_immediate_left_tail(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.immediate_left_tail.push_str(text);
+        let count = self.immediate_left_tail.chars().count();
+        if count > 16 {
+            let skip = count - 16;
+            if let Some((bidx, _)) = self.immediate_left_tail.char_indices().nth(skip) {
+                self.immediate_left_tail.drain(..bidx);
+            }
+        }
+    }
+
     pub fn update_surrounding_context(&mut self, left: &str, right: &str) {
-        let lt = left
-            .trim_matches(|c: char| c == '\u{FEFF}' || c == '\u{200B}')
-            .trim_end();
+        let left_no_zw = left.trim_matches(|c: char| c == '\u{FEFF}' || c == '\u{200B}');
+        if !left_no_zw.is_empty() {
+            self.set_immediate_left_tail(left_no_zw);
+        }
+        let lt = left_no_zw.trim_end();
         let rt = right
             .trim_matches(|c: char| c == '\u{FEFF}' || c == '\u{200B}')
             .trim_start();
@@ -1225,6 +1255,7 @@ impl ZimeRuntime {
         hotwords: &[String],
     ) {
         self.rolling_left = left.to_string();
+        self.set_immediate_left_tail(left);
         self.recent_committed.clear();
         self.active_right_context = right.to_string();
         self.context_mgr
@@ -1237,6 +1268,7 @@ impl ZimeRuntime {
 
     pub fn clear_context(&mut self) {
         self.rolling_left.clear();
+        self.immediate_left_tail.clear();
         self.recent_committed.clear();
         self.active_right_context.clear();
         self.user_store.clear_recent_context();
@@ -1251,6 +1283,7 @@ impl ZimeRuntime {
         if text.is_empty() {
             return;
         }
+        self.push_immediate_left_tail(text);
         self.rolling_left.push_str(text);
         let count = self.rolling_left.chars().count();
         if count > 64 {
@@ -1444,6 +1477,20 @@ impl ZimeRuntime {
         self.emit(RuntimeEvent::ModeChanged);
     }
 
+    pub fn set_period_after_digit_english(&mut self, enabled: bool) {
+        if self.config.input.period_after_digit_english == enabled {
+            return;
+        }
+        self.config.input.period_after_digit_english = enabled;
+        self.persist_current_config();
+        log_line(
+            "MODE",
+            &format!("Period after digit English -> {}", enabled),
+        );
+        self.emit(RuntimeEvent::ConfigChanged);
+        self.emit(RuntimeEvent::ModeChanged);
+    }
+
     pub fn set_inline_setting_candidates(&mut self, enabled: bool) {
         if self.config.input.inline_setting_candidates == enabled {
             return;
@@ -1522,6 +1569,70 @@ impl ZimeRuntime {
         self.config.input.numpad_decimal_always_english
             && key == KeyCode::NumpadDecimal
             && (ch == '.' || ch == '。')
+    }
+
+    /// Returns true when the current composition's effective text (selected candidate or raw buffer)
+    /// ends with an ASCII digit (`0`-`9`).
+    fn composing_preview_ends_with_digit(&self) -> bool {
+        if let Some(DisplayEntry::Normal(core_idx)) = self
+            .display_entries
+            .get(self.page * PAGE_SIZE + self.selected_in_page)
+        {
+            if let Some(cand) = self.comp.all_candidates().get(*core_idx) {
+                if let Some(last_seg) = cand.segments.last() {
+                    if let Some(c) = last_seg.text.chars().last() {
+                        return c.is_ascii_digit();
+                    }
+                }
+            }
+        }
+        let rem = self.comp.remaining_raw();
+        if let Some(c) = rem.chars().last() {
+            return c.is_ascii_digit();
+        }
+        self.comp
+            .committed_text()
+            .chars()
+            .last()
+            .map(|c| c.is_ascii_digit())
+            .unwrap_or(false)
+    }
+
+    /// Returns true when `period_after_digit_english` is enabled and pressing `.` immediately
+    /// follows an ASCII digit (`0`-`9`).
+    #[inline]
+    fn is_period_after_digit_english(&self, ch: char) -> bool {
+        if !self.config.input.period_after_digit_english || !(ch == '.' || ch == '。') {
+            return false;
+        }
+        if self.comp.is_active() {
+            self.composing_preview_ends_with_digit()
+        } else {
+            self.immediate_left_tail
+                .chars()
+                .last()
+                .map(|c| c.is_ascii_digit())
+                .unwrap_or(false)
+        }
+    }
+
+    fn resolve_passthrough_char(key: KeyCode, ch_str: &str, mods: Modifiers) -> Option<char> {
+        if let Some(c) = ch_str.chars().next() {
+            if ch_str.chars().count() == 1 && !c.is_control() {
+                return Some(c);
+            }
+        }
+        if !mods.shift {
+            match key {
+                KeyCode::Digit(d @ 0..=9) | KeyCode::Numpad(d @ 0..=9) => {
+                    return Some((b'0' + d) as char);
+                }
+                KeyCode::Space => return Some(' '),
+                KeyCode::NumpadDecimal => return Some('.'),
+                _ => {}
+            }
+        }
+        None
     }
 
     fn is_paired_quote_symbols(syms: &[String]) -> bool {
@@ -1690,6 +1801,9 @@ impl ZimeRuntime {
 
         // Unmatched Ctrl/Alt combos pass straight through to the app
         if mods.ctrl || mods.alt {
+            if !self.is_composing() {
+                self.immediate_left_tail.clear();
+            }
             return KeyOutcome {
                 eaten: false,
                 passthrough: self.passthrough,
@@ -1706,17 +1820,37 @@ impl ZimeRuntime {
                         self.recent_committed.pop();
                     }
                 }
+                self.immediate_left_tail.pop();
                 self.rollback_paired_punct_on_backspace();
             } else if key == KeyCode::Enter {
                 self.rolling_left.clear();
+                self.immediate_left_tail.clear();
                 self.append_recent_committed_boundary();
                 self.active_right_context.clear();
                 self.last_paired_punct_key = None;
                 self.trigger_context_capture(false);
+            } else if matches!(
+                key,
+                KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
+                    | KeyCode::Tab
+                    | KeyCode::Escape
+            ) {
+                self.immediate_left_tail.clear();
             }
         }
 
         let eaten = self.should_eat_key(key, ch_str, mods);
+        if !eaten && !self.is_composing() {
+            if let Some(pt_ch) = Self::resolve_passthrough_char(key, ch_str, mods) {
+                let mut buf = [0u8; 4];
+                self.push_immediate_left_tail(pt_ch.encode_utf8(&mut buf));
+            }
+        }
         KeyOutcome {
             eaten,
             passthrough: self.passthrough,
@@ -1796,7 +1930,7 @@ impl ZimeRuntime {
         }
 
         // Composing printable punctuation/symbol
-        if self.is_forced_english_punctuation(key, ch) {
+        if self.is_forced_english_punctuation(key, ch) || self.is_period_after_digit_english(ch) {
             return true;
         }
         if ch == ';' || self.is_syllable_separator(ch) || self.is_symbol_trigger(ch) {
@@ -1988,8 +2122,12 @@ impl ZimeRuntime {
         };
 
         // Forced English punctuation while composing (e.g. Numpad `.` when `numpad_decimal_always_english`
-        // is enabled): commit active composition and append literal ASCII `.` directly.
-        if self.comp.is_active() && self.is_forced_english_punctuation(key, ch) {
+        // is enabled, or `.` immediately after a digit when `period_after_digit_english` is enabled):
+        // commit active composition and append literal ASCII `.` directly.
+        if self.comp.is_active()
+            && (self.is_forced_english_punctuation(key, ch)
+                || self.is_period_after_digit_english(ch))
+        {
             let committed_body = self.commit_active_for_punctuation();
             let combined = format!("{}.", committed_body);
             self.append_rolling_left(&combined);
@@ -1998,6 +2136,11 @@ impl ZimeRuntime {
 
         // Idle direct punctuation (only active in Chinese punctuation mode)
         if !self.comp.is_active() && self.is_direct_idle_punctuation(ch) {
+            if self.is_period_after_digit_english(ch) {
+                self.last_paired_punct_key = None;
+                self.append_rolling_left(".");
+                return self.commit_outcome(".".to_string());
+            }
             if let Some(out_sym) = self.resolve_direct_idle_punctuation(ch) {
                 self.append_rolling_left(&out_sym);
                 return self.commit_outcome(out_sym);
@@ -3813,6 +3956,98 @@ mod tests {
             committed.ends_with('.'),
             "Numpad decimal while composing must append ASCII '.', got {:?}",
             committed
+        );
+    }
+
+    #[test]
+    fn test_period_after_digit_outputs_english_dot() {
+        let mut rt = make_test_runtime();
+        assert!(rt.config().input.period_after_digit_english);
+        assert_eq!(rt.config().input.punctuation_mode, PunctuationMode::Chinese);
+
+        // 1) Idle digit passthrough (`3`) followed by `.` -> English ASCII `.`
+        let tk3 = rt.test_key(KeyCode::Digit(3), "3", Modifiers::default(), true);
+        assert!(!tk3.eaten);
+        let dot1 = rt.process_key(KeyCode::Period, ".", Modifiers::default());
+        assert!(dot1.eaten);
+        assert_eq!(dot1.commit.as_deref(), Some("."));
+
+        // 2) Immediately pressing `.` again (now preceded by `.`, not a digit) -> Chinese `。`
+        let dot2 = rt.process_key(KeyCode::Period, ".", Modifiers::default());
+        assert!(dot2.eaten);
+        assert_eq!(dot2.commit.as_deref(), Some("。"));
+
+        // 3) Multi-dot numeric sequence like IP / version (`192.168.`)
+        for (k, s) in [
+            (KeyCode::Digit(1), "1"),
+            (KeyCode::Digit(9), "9"),
+            (KeyCode::Digit(2), "2"),
+        ] {
+            assert!(!rt.test_key(k, s, Modifiers::default(), true).eaten);
+        }
+        assert_eq!(
+            rt.process_key(KeyCode::Period, ".", Modifiers::default()).commit.as_deref(),
+            Some(".")
+        );
+        for (k, s) in [
+            (KeyCode::Digit(1), "1"),
+            (KeyCode::Digit(6), "6"),
+            (KeyCode::Digit(8), "8"),
+        ] {
+            assert!(!rt.test_key(k, s, Modifiers::default(), true).eaten);
+        }
+        assert_eq!(
+            rt.process_key(KeyCode::Period, ".", Modifiers::default()).commit.as_deref(),
+            Some(".")
+        );
+
+        // 4) `3`, `4`, `Backspace` still leaves `3` -> `.` outputs `.`
+        rt.test_key(KeyCode::Digit(3), "3", Modifiers::default(), true);
+        rt.test_key(KeyCode::Digit(4), "4", Modifiers::default(), true);
+        rt.test_key(KeyCode::Backspace, "", Modifiers::default(), true);
+        assert_eq!(
+            rt.process_key(KeyCode::Period, ".", Modifiers::default()).commit.as_deref(),
+            Some(".")
+        );
+
+        // 5) Digit followed by Space is NOT immediately preceded by a digit -> Chinese `。`
+        rt.test_key(KeyCode::Digit(5), "5", Modifiers::default(), true);
+        rt.test_key(KeyCode::Space, " ", Modifiers::default(), true);
+        assert_eq!(
+            rt.process_key(KeyCode::Period, ".", Modifiers::default()).commit.as_deref(),
+            Some("。")
+        );
+
+        // 6) Surrounding context sync: `"2026"` -> `.` ; `"2026 "` (trailing space) -> `。`
+        rt.update_surrounding_context("2026", "");
+        assert_eq!(
+            rt.process_key(KeyCode::Period, ".", Modifiers::default()).commit.as_deref(),
+            Some(".")
+        );
+        rt.update_surrounding_context("2026 ", "");
+        assert_eq!(
+            rt.process_key(KeyCode::Period, ".", Modifiers::default()).commit.as_deref(),
+            Some("。")
+        );
+
+        // 7) Shift + `.` (`>`) after a digit still outputs Chinese `》`
+        rt.test_key(KeyCode::Digit(7), "7", Modifiers::default(), true);
+        let gt = rt.process_key(
+            KeyCode::Period,
+            ">",
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(gt.commit.as_deref(), Some("》"));
+
+        // 8) When disabled, `.` after digit outputs Chinese `。`
+        rt.config.input.period_after_digit_english = false;
+        rt.test_key(KeyCode::Digit(8), "8", Modifiers::default(), true);
+        assert_eq!(
+            rt.process_key(KeyCode::Period, ".", Modifiers::default()).commit.as_deref(),
+            Some("。")
         );
     }
 
