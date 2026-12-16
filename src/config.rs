@@ -88,6 +88,10 @@ pub struct InputSettings {
     /// from the current mode).
     #[serde(default = "default_true")]
     pub inline_setting_candidates: bool,
+    /// When typing in Shuangpin mode, display full decoded Mandarin pinyin (`ni'hao`) in the
+    /// preedit instead of raw Shuangpin key letters (`ni'hc`). Default: `false`.
+    #[serde(default)]
+    pub shuangpin_show_full_pinyin: bool,
     /// Configurable shortcuts for mode switching.
     #[serde(default)]
     pub shortcuts: ShortcutSettings,
@@ -101,6 +105,7 @@ impl Default for InputSettings {
             period_after_digit_english: true,
             script_mode: ScriptMode::Simplified,
             inline_setting_candidates: true,
+            shuangpin_show_full_pinyin: false,
             shortcuts: ShortcutSettings::default(),
         }
     }
@@ -114,6 +119,10 @@ fn default_ai_debounce_ms() -> u64 {
     45
 }
 
+fn default_ai_model_variant() -> String {
+    "14m".to_string()
+}
+
 /// Phase 3 local on-device AI candidate suggestion & correction settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -121,7 +130,10 @@ pub struct Phase3AiSettings {
     /// Enable local Phase 3 async AI candidate suggestion / correction.
     #[serde(default)]
     pub enabled: bool,
-    /// Path to local quantized GGUF model (auto-discovered if empty).
+    /// Preferred built-in `.znlm` model variant: `"14m"` (default, fast) or `"28m"` (higher accuracy).
+    #[serde(default = "default_ai_model_variant")]
+    pub model_variant: String,
+    /// Path to local quantized `.znlm` model (auto-discovered if empty).
     #[serde(default)]
     pub model_path: String,
     /// Path to local `llama-server` binary (auto-discovered if empty).
@@ -146,6 +158,7 @@ impl Default for Phase3AiSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            model_variant: default_ai_model_variant(),
             model_path: String::new(),
             server_bin_path: String::new(),
             endpoint_url: String::new(),

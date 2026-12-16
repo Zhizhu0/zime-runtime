@@ -124,9 +124,27 @@ const KNOWN_PACK_META: &[PackMeta] = &[
     },
     PackMeta {
         id: "zime_nlm_14m_int8",
-        title: "端侧 14M 增量神经语言模型（Phase 3 · 推荐）",
-        description: "约 13.3 MB 纯 Rust 量化神经词图语言模型（.znlm），后台异步生成 Tab ✦ 语境智能建议。",
-        samples: &["Tab ✦ 智能建议", "14M 纯 Rust", "13.3 MB"],
+        title: "端侧 14M v4.1 INT8 神经语言模型（极速高精度）",
+        description: "约 13.0 MB 纯 Rust Hybrid DeltaNet+Attention 模型（INT8 量化），极速低延迟生成 Tab ✦ 语境智能建议。",
+        samples: &["14M v4.1", "INT8", "13.0 MB"],
+    },
+    PackMeta {
+        id: "zime_nlm_14m_q4",
+        title: "端侧 14M v4.1 Q4_0 神经语言模型（超轻量）",
+        description: "约 8.3 MB 14M Q4_0 分组 4-bit 量化模型，体积最小、搭配 AVX2+FMA+F16C 极速推理。",
+        samples: &["14M v4.1", "Q4_0", "8.3 MB"],
+    },
+    PackMeta {
+        id: "zime_nlm_28m_q4",
+        title: "端侧 28M v4.1 Q4_0 神经语言模型（强推 · 常驻L3）",
+        description: "约 16.3 MB 28M Q4_0 分组 4-bit 量化模型，完美常驻 24MB L3 缓存，兼具 28M 强消歧与极速响应。",
+        samples: &["28M v4.1", "Q4_0 推荐", "16.3 MB"],
+    },
+    PackMeta {
+        id: "zime_nlm_28m_int8",
+        title: "端侧 28M v4.1 INT8 神经语言模型（全精度增强）",
+        description: "约 27.1 MB 28M INT8 全精度神经词图模型，上下文消歧能力最强，适合大 L3 缓存桌面端。",
+        samples: &["28M v4.1", "INT8", "27.1 MB"],
     },
     PackMeta {
         id: "corpus",
@@ -1899,6 +1917,25 @@ fn http_download_once(
     }
 }
 
+/// Progress callback invoked by a platform HTTP downloader: `(bytes_downloaded, total_bytes_opt)`.
+/// Returns `false` if the download has been cancelled and should abort immediately.
+pub type PlatformProgressFn<'a> = &'a mut dyn FnMut(u64, Option<u64>) -> bool;
+
+/// Platform-provided HTTP downloader (e.g. Android `HttpURLConnection` via JNI).
+/// Arguments: `(url, tmp_path, proxy_opt, progress_cb) -> Result<(status_code, bytes_downloaded), String>`.
+pub type PlatformHttpDownloader = Arc<
+    dyn Fn(&str, &Path, Option<&str>, PlatformProgressFn<'_>) -> Result<(u32, u64), String>
+        + Send
+        + Sync,
+>;
+
+static PLATFORM_HTTP_DOWNLOADER: OnceLock<PlatformHttpDownloader> = OnceLock::new();
+
+/// Register a platform-native HTTP downloader (used on Android/iOS where WinHTTP and `curl` are unavailable).
+pub fn register_platform_http_downloader(downloader: PlatformHttpDownloader) {
+    let _ = PLATFORM_HTTP_DOWNLOADER.set(downloader);
+}
+
 #[cfg(not(windows))]
 fn http_download_once(
     url: &str,
@@ -1911,6 +1948,68 @@ fn http_download_once(
     if cancel.load(Ordering::Acquire) {
         return Err("下载已取消".to_string());
     }
+
+    if let Some(downloader) = PLATFORM_HTTP_DOWNLOADER.get() {
+        mutate_download_progress(map_key, true, |p, _| {
+            p.status = "downloading".to_string();
+            p.url = url.to_string();
+            p.mirror_label = infer_mirror_label(url);
+            p.total_bytes = total_hint;
+            p.message = "正在下载...".to_string();
+        });
+        let started_at = Instant::now();
+        let mut last_tick = Instant::now();
+        let mut last_bytes: u64 = 0;
+
+        let mut progress_cb = |downloaded: u64, total_opt: Option<u64>| -> bool {
+            if cancel.load(Ordering::Acquire) {
+                return false;
+            }
+            let now = Instant::now();
+            let dt = now.duration_since(last_tick).as_secs_f64();
+            if dt >= 0.15 {
+                let delta = downloaded.saturating_sub(last_bytes);
+                let speed = delta as f64 / dt.max(0.05);
+                last_tick = now;
+                last_bytes = downloaded;
+                mutate_download_progress(map_key, false, |p, _| {
+                    p.bytes_downloaded = downloaded;
+                    if total_opt.is_some() {
+                        p.total_bytes = total_opt;
+                    }
+                    p.speed_bps = speed;
+                    if speed > p.peak_speed_bps {
+                        p.peak_speed_bps = speed;
+                    }
+                    if let Some(tot) = p.total_bytes {
+                        if tot > downloaded && speed > 1.0 {
+                            p.eta_seconds = Some(((tot - downloaded) as f64 / speed).ceil());
+                        }
+                    }
+                });
+            }
+            true
+        };
+
+        let result = downloader(url, tmp_path, proxy, &mut progress_cb);
+        if cancel.load(Ordering::Acquire) {
+            let _ = fs::remove_file(tmp_path);
+            return Err("下载已取消".to_string());
+        }
+        let (status_code, total) = result?;
+        let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
+        let avg_speed = total as f64 / elapsed;
+        mutate_download_progress(map_key, false, |p, _| {
+            p.bytes_downloaded = total;
+            p.total_bytes = Some(total);
+            p.speed_bps = avg_speed;
+            if avg_speed > p.peak_speed_bps {
+                p.peak_speed_bps = avg_speed;
+            }
+        });
+        return Ok((status_code, total));
+    }
+
     let mut cmd = std::process::Command::new("curl");
     cmd.args(["-fsSL", "--connect-timeout", "15", "--max-time", "120", "-o"])
         .arg(tmp_path)

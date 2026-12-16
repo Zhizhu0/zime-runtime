@@ -46,6 +46,8 @@ impl UserProfileManager {
             _ => UserProfile::default(),
         };
         profile.half_life_hours = half_life_hours;
+        // Drop any legacy coordinate-poisoned code_prefs keys (`@(0.72,0.77)...`) from earlier touchscreen builds.
+        profile.code_prefs.retain(|k, _| !k.contains("@("));
         let last_saved_vocab_count =
             profile.zh_words.len() + profile.en_words.len() + profile.custom_phrases.len();
         let view = Arc::new(UserLexiconView::build(profile.clone(), base_lexicon));
@@ -329,9 +331,10 @@ impl UserProfileManager {
         rejected_word: &str,
     ) {
         let now_ts = self.effective_now_ts();
+        let norm_code = normalize_raw_code_for_pref(raw_code, engine.layout());
         if self
             .profile
-            .demote_rejected_top1(raw_code, rejected_word, now_ts)
+            .demote_rejected_top1(&norm_code, rejected_word, now_ts)
         {
             self.rebuild_view(engine.lexicon());
         }
@@ -399,9 +402,11 @@ impl UserProfileManager {
         for (seg, tok) in segments.iter().zip(tokens.iter()) {
             if !matches!(seg.channel, ChannelKind::Symbol | ChannelKind::Raw)
                 && !seg.is_typo
-                && seg.raw.len() >= 2
             {
-                self.profile.record_code_pref(&seg.raw, tok, 1.0, now_ts);
+                let norm_raw = normalize_raw_code_for_pref(&seg.raw, engine.layout());
+                if norm_raw.len() >= 2 {
+                    self.profile.record_code_pref(&norm_raw, tok, 1.0, now_ts);
+                }
             }
             if seg.channel == ChannelKind::English {
                 self.profile.reinforce_existing_en_word(&seg.text, 1.0, now_ts);
@@ -448,9 +453,10 @@ impl UserProfileManager {
                 {
                     self.profile
                         .add_or_boost_custom_phrase(&seg.text, atoms, 2.0, now_ts);
-                    if seg.raw.len() >= 2 {
+                    let norm_raw = normalize_raw_code_for_pref(&seg.raw, engine.layout());
+                    if norm_raw.len() >= 2 {
                         self.profile
-                            .record_code_pref(&seg.raw, &seg.text, 1.5, now_ts);
+                            .record_code_pref(&norm_raw, &seg.text, 1.5, now_ts);
                     }
                 }
             }
@@ -493,8 +499,9 @@ impl UserProfileManager {
                                 .collect();
                             self.learn_auto_phrase_at(engine, &word, &syls, now_ts);
                             let raw_all: String = run.iter().map(|s| s.raw.as_str()).collect();
-                            if raw_all.len() >= 2 {
-                                self.profile.record_code_pref(&raw_all, &word, 1.5, now_ts);
+                            let norm_all = normalize_raw_code_for_pref(&raw_all, engine.layout());
+                            if norm_all.len() >= 2 {
+                                self.profile.record_code_pref(&norm_all, &word, 1.5, now_ts);
                             }
                         }
                     }
@@ -624,10 +631,11 @@ impl UserProfileManager {
                 if valid && (2..=16).contains(&atoms.len()) {
                     let surface: String = segments.iter().map(|s| s.text.as_str()).collect();
                     let raw_all: String = segments.iter().map(|s| s.raw.as_str()).collect();
+                    let norm_all = normalize_raw_code_for_pref(&raw_all, engine.layout());
                     self.profile
                         .add_or_boost_custom_phrase(&surface, atoms, 2.0, now_ts);
-                    if raw_all.len() >= 2 {
-                        self.profile.record_code_pref(&raw_all, &surface, 2.0, now_ts);
+                    if norm_all.len() >= 2 {
+                        self.profile.record_code_pref(&norm_all, &surface, 2.0, now_ts);
                     }
                 }
             }
@@ -653,8 +661,9 @@ impl UserProfileManager {
                             .collect();
                         self.learn_auto_phrase_at(engine, &word, &syls, now_ts);
                         let raw_all: String = run.iter().map(|s| s.raw.as_str()).collect();
-                        if raw_all.len() >= 2 {
-                            self.profile.record_code_pref(&raw_all, &word, 1.5, now_ts);
+                        let norm_all = normalize_raw_code_for_pref(&raw_all, engine.layout());
+                        if norm_all.len() >= 2 {
+                            self.profile.record_code_pref(&norm_all, &word, 1.5, now_ts);
                         }
                     } else {
                         let mut j = 0;
@@ -920,4 +929,39 @@ fn compile_custom_phrase_atoms_from_surface(
     } else {
         None
     }
+}
+
+/// Translate any spatial `@(x,y)` touch coordinate tokens in `raw` into their nearest lowercase
+/// key letters on `layout`, matching `Lattice::primary_slice` so touchscreen commits learn and
+/// hit `UserProfile::code_prefs` identically to physical keyboard typing.
+fn normalize_raw_code_for_pref(raw: &str, layout: &zime_core::KeyboardLayout) -> String {
+    if !raw.contains("@(") {
+        return raw.trim().to_ascii_lowercase();
+    }
+    let chars: Vec<char> = raw.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < n {
+        if chars[i] == '@' && i + 1 < n && chars[i + 1] == '(' {
+            if let Some(rel) = chars[(i + 2)..n].iter().position(|&c| c == ')') {
+                let close = i + 2 + rel;
+                let inner: String = chars[(i + 2)..close].iter().collect();
+                let nums: Vec<f64> = inner
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<f64>().ok())
+                    .collect();
+                if nums.len() >= 2 {
+                    if let Some((ch, _)) = layout.nearest_keys(nums[0], nums[1], 10.0, 1).first() {
+                        out.push(ch.to_ascii_lowercase());
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(chars[i].to_ascii_lowercase());
+        i += 1;
+    }
+    out.trim().to_string()
 }

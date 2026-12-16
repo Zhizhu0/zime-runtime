@@ -10,6 +10,7 @@
 use crate::config::Phase3AiSettings;
 use crate::logger::log_line;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -57,10 +58,40 @@ pub struct NlmAsyncResult {
     pub margin: Option<f64>,
 }
 
-/// Default relative path of the Phase 3 `.znlm` model in `zime-packs` (GitHub Release asset).
+/// Default relative path of the Phase 3 14M INT8 `.znlm` model in `zime-packs` (GitHub Release asset).
 pub const DEFAULT_NLM_MODEL_REL: &str = "models/zime_nlm_14m_int8.znlm";
+/// Relative path of the Phase 3 14M Q4_0 `.znlm` model in `zime-packs` (GitHub Release asset).
+pub const DEFAULT_NLM_MODEL_14M_Q4_REL: &str = "models/zime_nlm_14m_q4.znlm";
+/// Relative path of the Phase 3 28M INT8 `.znlm` model in `zime-packs` (GitHub Release asset).
+pub const DEFAULT_NLM_MODEL_28M_REL: &str = "models/zime_nlm_28m_int8.znlm";
+/// Relative path of the Phase 3 28M Q4_0 `.znlm` model in `zime-packs` (GitHub Release asset).
+pub const DEFAULT_NLM_MODEL_28M_Q4_REL: &str = "models/zime_nlm_28m_q4.znlm";
 /// Default relative path of the Phase 3 16K tokenizer vocabulary in `zime-packs` (GitHub raw file).
 pub const DEFAULT_NLM_VOCAB_REL: &str = "vocab/zime_vocab_16k.json";
+
+/// Normalize model variant string to one of `"14m_int8"`, `"14m_q4"`, `"28m_int8"`, `"28m_q4"`.
+/// Backward-compatible with legacy `"14m"` -> `"14m_int8"` and `"28m"` -> `"28m_int8"`.
+pub fn normalize_model_variant(variant: &str) -> &'static str {
+    let low = variant.trim().to_ascii_lowercase();
+    let is_28m = low.contains("28m");
+    let is_q4 = low.contains("q4");
+    match (is_28m, is_q4) {
+        (true, true) => "28m_q4",
+        (true, false) => "28m_int8",
+        (false, true) => "14m_q4",
+        (false, false) => "14m_int8",
+    }
+}
+
+/// Return the default relative `.znlm` asset path for the requested model variant.
+pub fn nlm_model_rel_for_variant(variant: &str) -> &'static str {
+    match normalize_model_variant(variant) {
+        "28m_q4" => DEFAULT_NLM_MODEL_28M_Q4_REL,
+        "28m_int8" => DEFAULT_NLM_MODEL_28M_REL,
+        "14m_q4" => DEFAULT_NLM_MODEL_14M_Q4_REL,
+        _ => DEFAULT_NLM_MODEL_REL,
+    }
+}
 /// Maximum `<PAGE>` tail characters fed into the Phase 3 Neural LM context cache.
 pub const NLM_PAGE_MAX_CHARS: usize = 64;
 /// Maximum `<L>` tail characters fed into the Phase 3 Neural LM context cache
@@ -71,6 +102,7 @@ pub const NLM_LEFT_MAX_CHARS: usize = 50;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Phase3AiStatus {
     pub enabled: bool,
+    pub model_variant: String,
     pub ready: bool,
     pub running: bool,
     pub model_downloaded: bool,
@@ -79,6 +111,10 @@ pub struct Phase3AiStatus {
     pub resolved_vocab: String,
     pub model_size_mb: f64,
     pub last_latency_ms: u64,
+    /// Rolling average latency (ms) over the most recent 5 inference runs.
+    pub avg_latency_ms: u64,
+    /// Up to 5 most recent inference latencies (ms), oldest to newest.
+    pub recent_latencies_ms: Vec<u64>,
     pub requests_total: u64,
     pub requests_ok: u64,
     pub last_error: String,
@@ -103,7 +139,32 @@ struct InnerState {
     settings: Phase3AiSettings,
     loaded: Option<LoadedNlm>,
     ctx_cache: Option<ContextCache>,
+    recent_latencies: VecDeque<u64>,
     status: Phase3AiStatus,
+}
+
+const RECENT_LATENCY_WINDOW: usize = 5;
+
+fn record_inference_latency(
+    st: &mut InnerState,
+    status_cache: &Mutex<Phase3AiStatus>,
+    elapsed_ms: u64,
+) {
+    st.status.requests_total += 1;
+    st.status.requests_ok += 1;
+    st.status.last_latency_ms = elapsed_ms;
+    st.recent_latencies.push_back(elapsed_ms);
+    while st.recent_latencies.len() > RECENT_LATENCY_WINDOW {
+        st.recent_latencies.pop_front();
+    }
+    let n = st.recent_latencies.len() as u64;
+    let sum: u64 = st.recent_latencies.iter().copied().sum();
+    st.status.avg_latency_ms = if n > 0 { (sum + n / 2) / n } else { 0 };
+    st.status.recent_latencies_ms = st.recent_latencies.iter().copied().collect();
+    if let Ok(mut snap) = status_cache.lock() {
+        *snap = st.status.clone();
+    }
+    crate::events::publish(crate::events::BusEvent::LiveStatsUpdated);
 }
 
 /// Thread-safe Phase 3 Neural Lattice LM engine owned by `ZimeRuntime`.
@@ -111,6 +172,9 @@ struct InnerState {
 /// zero-block latest-only async beam search (`submit_async` for live typing).
 pub struct Phase3NlmEngine {
     inner: Mutex<InnerState>,
+    /// Dedicated micro-lock for read-only UI/SSE status snapshots so reading status
+    /// NEVER contends with 50-250ms background NLM inference holding `inner`.
+    status_cache: Mutex<Phase3AiStatus>,
     mailbox: Mutex<Option<NlmAsyncJob>>,
     cv: Condvar,
     latest_gen: AtomicU64,
@@ -122,6 +186,7 @@ impl Phase3NlmEngine {
     pub fn new(app_root: PathBuf, packs_root: PathBuf, settings: Phase3AiSettings) -> Arc<Self> {
         let mut status = Phase3AiStatus::default();
         status.enabled = settings.enabled;
+        status.model_variant = normalize_model_variant(&settings.model_variant).to_string();
         let model_opt = resolve_znlm_path(&settings, &packs_root, &app_root);
         let vocab_opt = resolve_vocab_path(&packs_root, &app_root);
         status.model_downloaded = model_opt.is_some();
@@ -133,6 +198,7 @@ impl Phase3NlmEngine {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
 
+        let status_init = status.clone();
         let eng = Arc::new(Self {
             inner: Mutex::new(InnerState {
                 app_root,
@@ -140,8 +206,10 @@ impl Phase3NlmEngine {
                 settings: settings.clone(),
                 loaded: None,
                 ctx_cache: None,
+                recent_latencies: VecDeque::with_capacity(RECENT_LATENCY_WINDOW),
                 status,
             }),
+            status_cache: Mutex::new(status_init),
             mailbox: Mutex::new(None),
             cv: Condvar::new(),
             latest_gen: AtomicU64::new(0),
@@ -415,6 +483,7 @@ impl Phase3NlmEngine {
         };
         st.settings = settings.clone();
         st.status.enabled = settings.enabled;
+        st.status.model_variant = normalize_model_variant(&settings.model_variant).to_string();
         let model_opt = resolve_znlm_path(&settings, &st.packs_root, &st.app_root);
         let vocab_opt = resolve_vocab_path(&st.packs_root, &st.app_root);
         st.status.model_downloaded = model_opt.is_some();
@@ -428,6 +497,12 @@ impl Phase3NlmEngine {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
 
+        if force_reload {
+            st.recent_latencies.clear();
+            st.status.last_latency_ms = 0;
+            st.status.avg_latency_ms = 0;
+            st.status.recent_latencies_ms.clear();
+        }
         if !settings.enabled {
             st.loaded = None;
             st.ctx_cache = None;
@@ -435,6 +510,9 @@ impl Phase3NlmEngine {
             st.status.running = false;
             st.status.last_error.clear();
             self.ready_flag.store(false, Ordering::Release);
+            if let Ok(mut snap) = self.status_cache.lock() {
+                *snap = st.status.clone();
+            }
             return;
         }
 
@@ -449,6 +527,9 @@ impl Phase3NlmEngine {
             } else {
                 "未下载 zime_vocab_16k.json 词表，请点击「从 GitHub 下载模型」".into()
             };
+            if let Ok(mut snap) = self.status_cache.lock() {
+                *snap = st.status.clone();
+            }
             return;
         };
 
@@ -460,6 +541,9 @@ impl Phase3NlmEngine {
                     st.status.running = true;
                     st.status.last_error.clear();
                     self.ready_flag.store(true, Ordering::Release);
+                    if let Ok(mut snap) = self.status_cache.lock() {
+                        *snap = st.status.clone();
+                    }
                     return;
                 }
             }
@@ -497,6 +581,9 @@ impl Phase3NlmEngine {
                 self.ready_flag.store(false, Ordering::Release);
             }
         }
+        if let Ok(mut snap) = self.status_cache.lock() {
+            *snap = st.status.clone();
+        }
     }
 
     /// Lock-free readiness check so the foreground typing thread NEVER blocks on background
@@ -506,27 +593,11 @@ impl Phase3NlmEngine {
         self.ready_flag.load(Ordering::Acquire)
     }
 
+    /// Microsecond non-blocking status snapshot (reads dedicated `status_cache`, never blocks on NLM inference).
     pub fn status_snapshot(&self) -> Phase3AiStatus {
-        self.inner
+        self.status_cache
             .lock()
-            .map(|st| {
-                let mut s = st.status.clone();
-                let model_opt = resolve_znlm_path(&st.settings, &st.packs_root, &st.app_root);
-                let vocab_opt = resolve_vocab_path(&st.packs_root, &st.app_root);
-                s.model_downloaded = model_opt.is_some();
-                s.vocab_downloaded = vocab_opt.is_some();
-                if let Some(p) = model_opt {
-                    s.resolved_model = p.to_string_lossy().into_owned();
-                } else {
-                    s.resolved_model.clear();
-                }
-                if let Some(p) = vocab_opt {
-                    s.resolved_vocab = p.to_string_lossy().into_owned();
-                } else {
-                    s.resolved_vocab.clear();
-                }
-                s
-            })
+            .map(|s| s.clone())
             .unwrap_or_default()
     }
 
@@ -612,9 +683,7 @@ impl Phase3NlmEngine {
         };
 
         let elapsed_ms = t0.elapsed().as_millis() as u64;
-        st.status.requests_total += 1;
-        st.status.requests_ok += 1;
-        st.status.last_latency_ms = elapsed_ms;
+        record_inference_latency(&mut st, &self.status_cache, elapsed_ms);
         out
     }
 
@@ -740,9 +809,7 @@ impl Phase3NlmEngine {
                 .score_sequences_shared_prefix(&cache.state, &cache.base_h, &seqs);
 
         let elapsed_ms = t0.elapsed().as_millis() as u64;
-        st.status.requests_total += 1;
-        st.status.requests_ok += 1;
-        st.status.last_latency_ms = elapsed_ms;
+        record_inference_latency(&mut st, &self.status_cache, elapsed_ms);
 
         // Blend NLM log-prob with coarse rank prior (rank_pen = 1.0, optimal on 120-case golden eval)
         let mut order: Vec<(usize, f32, f32)> = nlm_scores
@@ -1018,7 +1085,8 @@ fn load_nlm_pair(model_path: &Path, vocab_path: &Path) -> Result<LoadedNlm, Stri
     })
 }
 
-/// Auto-discover local `zime_nlm_14m_int8.znlm` (prioritizing `packs_root/models/` downloaded from GitHub).
+/// Auto-discover local `.znlm` model matching the selected `model_variant` (`"14m"` or `"28m"`),
+/// prioritizing `packs_root/models/` downloaded from GitHub.
 pub fn resolve_znlm_path(
     settings: &Phase3AiSettings,
     packs_root: &Path,
@@ -1031,22 +1099,46 @@ pub fn resolve_znlm_path(
             return Some(p);
         }
     }
-    let candidates = [
-        packs_root.join("models").join("zime_nlm_14m_int8.znlm"),
-        app_root.join("models").join("zime_nlm_14m_int8.znlm"),
-        app_root.join("zime_nlm_14m_int8.znlm"),
-    ];
-    for p in candidates {
-        if p.is_file() {
-            return Some(p);
+    let variant = normalize_model_variant(&settings.model_variant);
+    let preferred_names: &[&str] = match variant {
+        "28m_q4" => &["zime_nlm_28m_q4.znlm", "zime_nlm_28m_v4_1_q4.znlm"],
+        "28m_int8" => &[
+            "zime_nlm_28m_int8.znlm",
+            "zime_nlm_28m_v4_1_int8.znlm",
+            "zime_nlm_28m_int8_v3_full.znlm",
+        ],
+        "14m_q4" => &["zime_nlm_14m_q4.znlm", "zime_nlm_14m_v4_1_q4.znlm"],
+        _ => &["zime_nlm_14m_int8.znlm", "zime_nlm_14m_v4_1_int8.znlm"],
+    };
+    for name in preferred_names {
+        for p in [
+            packs_root.join("models").join(name),
+            app_root.join("models").join(name),
+            app_root.join(name),
+        ] {
+            if p.is_file() {
+                return Some(p);
+            }
         }
     }
+    // Strict variant + quantization directory scan so selecting e.g. 28m_q4 never silently loads 28m_int8 or 14m
+    let want_28m = variant.starts_with("28m");
+    let want_q4 = variant.ends_with("q4");
     for dir in [packs_root.join("models"), app_root.join("models")] {
         if let Ok(rd) = fs::read_dir(dir) {
             for ent in rd.flatten() {
                 let p = ent.path();
                 if p.extension().and_then(|s| s.to_str()) == Some("znlm") && p.is_file() {
-                    return Some(p);
+                    let fname = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let is_28m = fname.contains("28m");
+                    let is_q4 = fname.contains("q4");
+                    if is_28m == want_28m && is_q4 == want_q4 {
+                        return Some(p);
+                    }
                 }
             }
         }

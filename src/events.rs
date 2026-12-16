@@ -20,6 +20,8 @@ pub enum BusEvent {
     LogsCleared,
     /// Pack download progress updated (throttled for streaming chunks, immediate on start/done/error).
     DownloadProgress,
+    /// Typing character stats or Phase 3 AI inference latency updated (real-time lightweight SSE push).
+    LiveStatsUpdated,
 }
 
 const SUBSCRIBER_QUEUE_CAP: usize = 256;

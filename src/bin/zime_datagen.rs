@@ -13,8 +13,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use zime_runtime::zime_core::{
-    generate_sample_with_keys, generate_training_sample, DatagenConfig, DecodeResources,
-    EngineConfig, InputMode, NoiseConfig, SplitMix64, TrainingSample, ZimeTokenizer,
+    generate_sample_with_keys, generate_sample_with_tokens, generate_training_sample,
+    DatagenConfig, DecodeResources, EngineConfig, InputMode, InputToken, NoiseConfig, SplitMix64,
+    TrainingSample, ZimeTokenizer,
 };
 use zime_runtime::{load_engine_config_file, AssetLoader};
 
@@ -36,6 +37,9 @@ struct InputRecord {
     keys: Option<String>,
     #[serde(default)]
     clean_keys: Option<String>,
+    /// Optional 2D normalized `[x, y]` spatial touch coordinates on QWERTY layout.
+    #[serde(default)]
+    coords: Option<Vec<[f64; 2]>>,
     #[serde(default)]
     has_noise: Option<bool>,
     #[serde(default)]
@@ -318,6 +322,7 @@ fn extract_plain_text_records(
                         mode: None,
                         keys: None,
                         clean_keys: None,
+                        coords: None,
                         has_noise: None,
                         page: build_unleaked_page(&chars, start, i),
                         left: chars[left_start..start].iter().collect(),
@@ -349,6 +354,7 @@ fn extract_plain_text_records(
                                 mode: None,
                                 keys: None,
                                 clean_keys: None,
+                                coords: None,
                                 has_noise: None,
                                 page: build_unleaked_page(&chars, win_start, win_end),
                                 left: chars[left_start..win_start].iter().collect(),
@@ -553,7 +559,39 @@ fn run() -> Result<(), String> {
                         seed ^ ((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
                             ^ (tid as u64),
                     );
-                    let sample: TrainingSample = if let Some(ref explicit_keys) = rec.keys {
+                    let sample: TrainingSample = if let Some(ref coords) = rec.coords {
+                        let rec_mode = rec.mode.unwrap_or(dcfg_ref.mode);
+                        let tokens: Vec<InputToken> = coords
+                            .iter()
+                            .map(|&[x, y]| InputToken::TouchPoint {
+                                x,
+                                y,
+                                sigma: None,
+                                timestamp_ms: None,
+                            })
+                            .collect();
+                        let key_str = rec
+                            .keys
+                            .as_deref()
+                            .or(rec.clean_keys.as_deref())
+                            .unwrap_or("");
+                        generate_sample_with_tokens(
+                            engine,
+                            &res,
+                            tok_ref,
+                            &rec.page,
+                            &rec.left,
+                            &rec.right,
+                            &tokens,
+                            key_str,
+                            rec.clean_keys.as_deref(),
+                            &rec.target,
+                            rec_mode,
+                            rec.has_noise.unwrap_or(true),
+                            Vec::new(),
+                            dcfg_ref,
+                        )
+                    } else if let Some(ref explicit_keys) = rec.keys {
                         let rec_mode = rec.mode.unwrap_or(dcfg_ref.mode);
                         let rec_noise = rec.has_noise.unwrap_or_else(|| {
                             rec.clean_keys

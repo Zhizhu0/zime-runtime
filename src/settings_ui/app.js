@@ -7,9 +7,9 @@ let CFG = null;
 let PRESETS = null;
 let CATALOG = null;
 let STATS = null;
+let TYPING_STATS = null;
 let PHASE3_AI_CFG = null;
 let PHASE3_AI_STATUS = null;
-let PHASE3_DOWNLOADING = false;
 
 let ACTIVE_TAB = 'home';
 let ACTIVE_RES_SUB = 'core';
@@ -386,6 +386,10 @@ function applyServerInputState(data) {
     location.reload();
     return;
   }
+  if (STATS && STATS.loading && data.loading === false) {
+    reloadConfigAfterReconnect();
+    return;
+  }
   const modePill = document.getElementById('topbarModePill');
   if (modePill && data.mode_badge) {
     modePill.textContent = data.passthrough ? '英文透传' : data.mode_badge;
@@ -423,6 +427,7 @@ function applyServerConfigPush(data, isBootReady) {
   if (!data || !data.ok) return;
   const wasLoading = !!(STATS && STATS.loading);
   if (data.stats) STATS = data.stats;
+  if (data.typing_stats) TYPING_STATS = data.typing_stats;
   if (data.presets) PRESETS = data.presets;
   if (data.catalog) CATALOG = data.catalog;
 
@@ -451,7 +456,15 @@ function applyServerConfigPush(data, isBootReady) {
 
 function applyLogPush(data) {
   if (!data) return;
-  if (data.stats) { STATS = data.stats; renderContextStatsOnly(); }
+  if (data.stats) {
+    const wasLoading = !!(STATS && STATS.loading);
+    STATS = data.stats;
+    if (wasLoading && !STATS.loading) {
+      reloadConfigAfterReconnect();
+    } else {
+      renderContextStatsOnly();
+    }
+  }
   const auto = document.getElementById('autoRefreshLog');
   if (auto && !auto.checked) return;
   const incoming = Array.isArray(data.lines) ? data.lines : (data.line ? [data.line] : []);
@@ -486,7 +499,9 @@ function connectEventStream() {
   EVENT_SOURCE = es;
 
   es.addEventListener('open', () => {
-    if (SSE_HAD_ERROR) { SSE_HAD_ERROR = false; reloadConfigAfterReconnect(); }
+    const needCatchup = SSE_HAD_ERROR || !!(STATS && STATS.loading);
+    SSE_HAD_ERROR = false;
+    if (needCatchup) { reloadConfigAfterReconnect(); }
   });
   es.addEventListener('error', () => { SSE_HAD_ERROR = true; });
   es.addEventListener('input_state', e => {
@@ -509,6 +524,21 @@ function connectEventStream() {
   es.addEventListener('download_progress', e => {
     try { applyDownloadSnapshot(JSON.parse(e.data)); } catch (_) {}
   });
+  es.addEventListener('live_stats', e => {
+    try { applyLiveStatsPush(JSON.parse(e.data)); } catch (_) {}
+  });
+}
+
+function applyLiveStatsPush(data) {
+  if (!data || !data.ok) return;
+  if (data.typing_stats) {
+    TYPING_STATS = data.typing_stats;
+  }
+  if (data.ai_status) {
+    PHASE3_AI_STATUS = data.ai_status;
+    renderPhase3AiStatusOnly();
+  }
+  renderHome();
 }
 
 // ============================================================================
@@ -521,6 +551,7 @@ async function init() {
   PRESETS = data.presets;
   CATALOG = data.catalog || {};
   STATS = data.stats;
+  if (data.typing_stats) TYPING_STATS = data.typing_stats;
   if (data.ai_status) PHASE3_AI_STATUS = data.ai_status;
   if (CFG && CFG.ai) PHASE3_AI_CFG = CFG.ai;
   INITIAL_UI_HASH = data.ui_hash || '';
@@ -582,6 +613,7 @@ function renderHome() {
   ensureInputCfg();
 
   const ready = !!STATS.ready;
+  const loading = !!STATS.loading;
   const manifestExists = !!(CATALOG && CATALOG.manifest_exists);
   const st = STATS.setup_status || {};
   const lex = STATS.lexicon || {};
@@ -597,7 +629,7 @@ function renderHome() {
   }
   const sideSub = document.getElementById('sidebarStatusSub');
   if (sideSub) {
-    sideSub.textContent = ready ? '引擎就绪 · 实时同步' : '待下载核心词库';
+    sideSub.textContent = loading ? '正在加载词库…' : (ready ? '引擎就绪 · 实时同步' : '待下载核心词库');
   }
 
   // Hero Card
@@ -616,19 +648,23 @@ function renderHome() {
       : '<svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M12 4v10m0 0l-4-4m4 4l4-4M5 18h14" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   }
   if (hTitle) {
-    if (STATS.loading) hTitle.textContent = '正在加载词库与模型…';
+    if (loading) hTitle.textContent = '正在加载本地词库与模型…';
     else if (ready) hTitle.textContent = 'ZIME 已就绪，可流畅打字';
     else hTitle.textContent = '只需两步，下载基础词库即可开始使用';
   }
   if (hSub) {
-    if (ready) {
+    if (loading) {
+      hSub.textContent = '正在从本地读取已安装的词库与语言模型，加载完成后会自动刷新…';
+    } else if (ready) {
       hSub.textContent = `中文 ${(lex.zh_words || 0).toLocaleString()} 词 · 英文 ${(lex.en_words || 0).toLocaleString()} 词 · 已启扩展包 ${mountedCnt} 个`;
     } else {
       hSub.textContent = '安装包纯净不含大体积资源，全部按需下载';
     }
   }
   if (hActions) {
-    if (!manifestExists) {
+    if (loading) {
+      hActions.innerHTML = `<button class="btn" disabled>加载中…</button>`;
+    } else if (!manifestExists) {
       hActions.innerHTML = `
         <button class="btn btn-primary" onclick="syncRemotePacks()">获取云端资源目录</button>
         <button class="btn" onclick="switchTab('resources');setResourceSubTab('mounted')">导入本地词库</button>
@@ -647,10 +683,10 @@ function renderHome() {
     }
   }
 
-  // Visual 3-Step Guide (only when not ready)
+  // Visual 3-Step Guide (only when not ready and not still loading)
   const stepper = document.getElementById('homeStepperCard');
   if (stepper) {
-    stepper.style.display = ready ? 'none' : 'block';
+    stepper.style.display = (ready || loading) ? 'none' : 'block';
     const b1 = document.getElementById('stepBox1');
     const t1 = document.getElementById('stepTag1');
     const b2 = document.getElementById('stepBox2');
@@ -682,16 +718,24 @@ function renderHome() {
         ico: '中', bg: 'var(--accent-soft)', color: 'var(--accent)',
         name: '中文词库',
         ok: !!st.zh_dicts,
-        pill: st.zh_dicts ? { cls: 'ok', txt: '已就绪' } : { cls: 'cloud', txt: '☁ 需下载' },
-        stat: st.zh_dicts ? `${(lex.zh_words || 0).toLocaleString()} 词条` : '核心必备 · 点击前往安装',
+        pill: st.zh_dicts
+          ? { cls: 'ok', txt: '已就绪' }
+          : (loading ? { cls: 'active', txt: '加载中…' } : { cls: 'cloud', txt: '☁ 需下载' }),
+        stat: st.zh_dicts
+          ? `${(lex.zh_words || 0).toLocaleString()} 词条`
+          : (loading ? '正在从本地读取…' : '核心必备 · 点击前往安装'),
         action: `switchTab('resources');setResourceSubTab('core')`,
       },
       {
         ico: 'En', bg: 'var(--emerald-soft)', color: 'var(--emerald)',
         name: '英文词库',
         ok: !!st.en_dicts,
-        pill: st.en_dicts ? { cls: 'ok', txt: '已就绪' } : { cls: 'cloud', txt: '☁ 需下载' },
-        stat: st.en_dicts ? `${(lex.en_words || 0).toLocaleString()} 词条` : '中英混输推荐下载',
+        pill: st.en_dicts
+          ? { cls: 'ok', txt: '已就绪' }
+          : (loading ? { cls: 'active', txt: '加载中…' } : { cls: 'cloud', txt: '☁ 需下载' }),
+        stat: st.en_dicts
+          ? `${(lex.en_words || 0).toLocaleString()} 词条`
+          : (loading ? '正在从本地读取…' : '中英混输推荐下载'),
         action: `switchTab('resources');setResourceSubTab('core')`,
       },
       {
@@ -700,8 +744,12 @@ function renderHome() {
         ok: !!(st.word_lm || st.char_lm),
         pill: (st.word_lm && st.char_lm)
           ? { cls: 'ok', txt: '双轨就绪' }
-          : ((st.word_lm || st.char_lm) ? { cls: 'active', txt: '已装 1 项' } : { cls: 'cloud', txt: '☁ 推荐下载' }),
-        stat: (st.word_lm || st.char_lm) ? '整句语义消歧已开启' : '大幅提升整句准确率',
+          : ((st.word_lm || st.char_lm)
+            ? { cls: 'active', txt: '已装 1 项' }
+            : (loading ? { cls: 'active', txt: '加载中…' } : { cls: 'cloud', txt: '☁ 推荐下载' })),
+        stat: (st.word_lm || st.char_lm)
+          ? '整句语义消歧已开启'
+          : (loading ? '正在从本地读取…' : '大幅提升整句准确率'),
         action: `switchTab('resources');setResourceSubTab('models')`,
       },
       {
@@ -710,8 +758,8 @@ function renderHome() {
         ok: aiOn && aiReady,
         pill: aiOn
           ? (aiReady ? { cls: 'ai', txt: '运行中' } : { cls: 'active', txt: '已启用' })
-          : (aiDl ? { cls: 'muted', txt: '已下载' } : { cls: 'cloud', txt: '☁ 可选 13MB' }),
-        stat: aiOn ? '按 Tab 一键采纳智能建议' : '14M 本地神经模型',
+          : (aiDl ? { cls: 'muted', txt: '已下载' } : { cls: 'cloud', txt: `☁ 可选 ${phase3MetaForVariant(PHASE3_AI_CFG && PHASE3_AI_CFG.model_variant).sizeHint}` }),
+        stat: aiOn ? '按 Tab 一键采纳智能建议' : `${phase3MetaForVariant(PHASE3_AI_CFG && PHASE3_AI_CFG.model_variant).label} 本地神经模型`,
         action: `switchTab('smart');setSmartSubTab('ai')`,
       },
       {
@@ -730,10 +778,28 @@ function renderHome() {
         stat: '编程 / 医学 / 金融 / 31 款游戏词包',
         action: `switchTab('resources');setResourceSubTab('domains')`,
       },
+      (() => {
+        const ts = TYPING_STATS || {};
+        const totalChars = Number(ts.total_chars_all_devices || 0);
+        const totalCommits = Number(ts.total_commits_all_devices || 0);
+        const devCnt = Number(ts.device_count || 1);
+        const devTitle = ts.current_device_id
+          ? `当前设备: ${ts.current_device_name || ''} (${ts.current_device_id}) · 本机 ${Number(ts.current_device_chars || 0).toLocaleString()} 字`
+          : '点击刷新累计字数';
+        return {
+          ico: '⌨', bg: 'rgba(16,185,129,0.12)', color: '#10b981',
+          name: '累计输入字数',
+          ok: totalChars > 0,
+          pill: { cls: totalChars > 0 ? 'ok' : 'muted', txt: `${totalChars.toLocaleString()} 字` },
+          stat: `全设备总和 · 共 ${devCnt} 台设备 · 上屏 ${totalCommits.toLocaleString()} 次`,
+          title: devTitle,
+          action: `refreshTypingStats(true)`,
+        };
+      })(),
     ];
 
     capGrid.innerHTML = caps.map(c => `
-      <div class="cap-card ${c.pill.cls === 'cloud' ? 'need-dl' : ''}" onclick="${c.action}">
+      <div class="cap-card ${c.pill.cls === 'cloud' ? 'need-dl' : ''}" title="${escHtml(c.title || '')}" onclick="${c.action}">
         <div class="cap-top">
           <div class="cap-ico" style="background:${c.bg};color:${c.color}">${c.ico}</div>
           <span class="status-pill ${c.pill.cls}">${escHtml(c.pill.txt)}</span>
@@ -1347,9 +1413,64 @@ function appendSymItem(k, input) {
 // ============================================================================
 // 4. SMART: PHASE 3 AI, TYPO & USER PROFILE
 // ============================================================================
-function getPhase3CatalogAsset() {
+function normalizePhase3Variant(v) {
+  const low = String(v || '').trim().toLowerCase();
+  const is28 = low.includes('28m');
+  const isQ4 = low.includes('q4');
+  if (is28 && isQ4) return '28m_q4';
+  if (is28) return '28m_int8';
+  if (isQ4) return '14m_q4';
+  return '14m_int8';
+}
+
+function splitPhase3Variant(v) {
+  const norm = normalizePhase3Variant(v);
+  return {
+    size: norm.startsWith('28m') ? '28m' : '14m',
+    quant: norm.endsWith('q4') ? 'q4' : 'int8',
+  };
+}
+
+function phase3MetaForVariant(v) {
+  const norm = normalizePhase3Variant(v);
+  const table = {
+    '14m_int8': { id: 'zime_nlm_14m_int8', rel: 'models/zime_nlm_14m_int8.znlm', sizeHint: '13.0 MB', label: '14M INT8' },
+    '14m_q4':   { id: 'zime_nlm_14m_q4',   rel: 'models/zime_nlm_14m_q4.znlm',   sizeHint: '8.3 MB',  label: '14M Q4_0' },
+    '28m_int8': { id: 'zime_nlm_28m_int8', rel: 'models/zime_nlm_28m_int8.znlm', sizeHint: '27.1 MB', label: '28M INT8' },
+    '28m_q4':   { id: 'zime_nlm_28m_q4',   rel: 'models/zime_nlm_28m_q4.znlm',   sizeHint: '16.3 MB', label: '28M Q4_0' },
+  };
+  return table[norm] || table['14m_int8'];
+}
+
+function getSelectedPhase3Variant() {
+  const selSize = document.getElementById('selPhase3Size');
+  const selQuant = document.getElementById('selPhase3Quant');
+  if (selSize && selQuant) {
+    return normalizePhase3Variant(`${selSize.value}_${selQuant.value}`);
+  }
+  return normalizePhase3Variant(PHASE3_AI_CFG && PHASE3_AI_CFG.model_variant);
+}
+
+function phase3VariantForItem(item) {
+  const id = String((item && item.id) || '').toLowerCase();
+  const path = String((item && item.path) || '').toLowerCase();
+  const s = `${id} ${path}`;
+  return normalizePhase3Variant(s);
+}
+
+function phase3RelPathForVariant(variant) {
+  return phase3MetaForVariant(variant).rel;
+}
+
+function isPhase3VariantDownloading(variant) {
+  const rel = phase3RelPathForVariant(variant);
+  return ACTIVE_DOWNLOADS.has(rel) || !!activeDownloadForRel(rel);
+}
+
+function getPhase3CatalogAsset(variant) {
+  const meta = phase3MetaForVariant(variant || getSelectedPhase3Variant());
   const arr = (CATALOG && CATALOG.release_assets) || [];
-  return arr.find(it => it && (it.id === 'zime_nlm_14m_int8' || String(it.path || '').endsWith('.znlm'))) || null;
+  return arr.find(it => it && (it.id === meta.id || normPath(it.path) === meta.rel)) || null;
 }
 
 async function refreshPhase3Ai() {
@@ -1363,39 +1484,50 @@ async function refreshPhase3Ai() {
     PHASE3_AI_STATUS = st;
 
     const chkEn = document.getElementById('chkPhase3Enabled');
+    const selSize = document.getElementById('selPhase3Size');
+    const selQuant = document.getElementById('selPhase3Quant');
     const inpM = document.getElementById('inpPhase3Model');
     const chkH = document.getElementById('chkPhase3CollectHard');
     const badge = document.getElementById('phase3AiBadge');
     const info = document.getElementById('phase3AiStatusText');
     const btnGo = document.getElementById('btnGoPhase3Resource');
 
+    const variant = normalizePhase3Variant(ai.model_variant);
+    const { size, quant } = splitPhase3Variant(variant);
+    const sizeHint = phase3MetaForVariant(variant).sizeHint;
     const downloaded = !!(st.model_downloaded && st.vocab_downloaded);
-    const catAsset = getPhase3CatalogAsset();
+    const catAsset = getPhase3CatalogAsset(variant);
     const hasUpdate = downloaded && !!(catAsset && catAsset.has_update);
+    const varDownloading = isPhase3VariantDownloading(variant);
 
     if (chkEn) chkEn.checked = !!ai.enabled;
+    if (selSize && document.activeElement !== selSize) selSize.value = size;
+    if (selQuant && document.activeElement !== selQuant) selQuant.value = quant;
     if (inpM && document.activeElement !== inpM) inpM.value = ai.model_path || '';
     if (chkH) chkH.checked = !!ai.collect_hard_examples;
 
     if (badge) {
-      if (!downloaded && !st.ready) { badge.className = 'status-pill cloud'; badge.textContent = '☁ 需下载 13.3 MB'; }
+      if (!downloaded && !st.ready) { badge.className = 'status-pill cloud'; badge.textContent = `☁ 需下载 ${sizeHint}`; }
       else if (!ai.enabled) { badge.className = 'status-pill muted'; badge.textContent = '已下载 · 未启用'; }
       else if (st.ready) {
         badge.className = 'status-pill ai';
-        badge.textContent = `运行中 · ${st.last_latency_ms ? st.last_latency_ms + 'ms' : (st.model_size_mb ? st.model_size_mb + ' MB' : '就绪')}`;
+        const recent = Array.isArray(st.recent_latencies_ms) ? st.recent_latencies_ms : [];
+        const hasAvg = recent.length > 0;
+        badge.textContent = `运行中 · ${hasAvg ? '近5次均耗 ' + st.avg_latency_ms + 'ms' : (st.model_size_mb ? st.model_size_mb + ' MB' : '就绪')}`;
+        badge.title = hasAvg ? `最近 ${recent.length} 次推理耗时: [${recent.join(', ')}] ms` : '等待首次推理';
       }
       else if (st.last_error) { badge.className = 'status-pill err'; badge.textContent = '异常'; }
       else { badge.className = 'status-pill active'; badge.textContent = '加载中…'; }
     }
     if (btnGo) {
       if (!downloaded) {
-        btnGo.textContent = PHASE3_DOWNLOADING ? '下载中…' : '☁ 下载并启用模型 (13.3 MB)';
+        btnGo.textContent = varDownloading ? '下载中…' : `☁ 下载并启用模型 (${sizeHint})`;
         btnGo.className = 'btn btn-sm btn-primary';
-        btnGo.disabled = PHASE3_DOWNLOADING;
+        btnGo.disabled = varDownloading;
       } else if (hasUpdate) {
-        btnGo.textContent = '发现新版本 · 立即更新';
+        btnGo.textContent = varDownloading ? '更新中…' : '发现新版本 · 立即更新';
         btnGo.className = 'btn btn-sm btn-amber';
-        btnGo.disabled = PHASE3_DOWNLOADING;
+        btnGo.disabled = varDownloading;
       } else {
         btnGo.textContent = '在资源中心管理';
         btnGo.className = 'btn btn-sm btn-soft';
@@ -1404,29 +1536,85 @@ async function refreshPhase3Ai() {
     }
     if (info) {
       const mShow = st.resolved_model || '尚未下载模型';
+      const recent = Array.isArray(st.recent_latencies_ms) ? st.recent_latencies_ms : [];
+      const latPart = recent.length > 0
+        ? ` · 近${recent.length}次均耗 ${st.avg_latency_ms}ms（末次 ${st.last_latency_ms}ms）`
+        : '';
       const errPart = st.last_error ? ` · <span style="color:var(--danger)">${escHtml(st.last_error)}</span>` : '';
-      info.innerHTML = `${escHtml(mShow)} · 累计建议 ${st.requests_ok || 0} 次${errPart}`;
+      info.innerHTML = `${escHtml(mShow)} · 累计建议 ${st.requests_ok || 0} 次${latPart}${errPart}`;
     }
     renderHome();
     renderDictPacks();
   } catch (_) {}
 }
 
+function renderPhase3AiStatusOnly() {
+  const ai = PHASE3_AI_CFG || {};
+  const st = PHASE3_AI_STATUS || {};
+  const badge = document.getElementById('phase3AiBadge');
+  const info = document.getElementById('phase3AiStatusText');
+  const variant = normalizePhase3Variant(ai.model_variant);
+  const sizeHint = phase3MetaForVariant(variant).sizeHint;
+  const downloaded = !!(st.model_downloaded && st.vocab_downloaded);
+  if (badge) {
+    if (!downloaded && !st.ready) { badge.className = 'status-pill cloud'; badge.textContent = `☁ 需下载 ${sizeHint}`; }
+    else if (!ai.enabled) { badge.className = 'status-pill muted'; badge.textContent = '已下载 · 未启用'; }
+    else if (st.ready) {
+      badge.className = 'status-pill ai';
+      const recent = Array.isArray(st.recent_latencies_ms) ? st.recent_latencies_ms : [];
+      const hasAvg = recent.length > 0;
+      badge.textContent = `运行中 · ${hasAvg ? '近5次均耗 ' + st.avg_latency_ms + 'ms' : (st.model_size_mb ? st.model_size_mb + ' MB' : '就绪')}`;
+      badge.title = hasAvg ? `最近 ${recent.length} 次推理耗时: [${recent.join(', ')}] ms` : '等待首次推理';
+    }
+    else if (st.last_error) { badge.className = 'status-pill err'; badge.textContent = '异常'; }
+    else { badge.className = 'status-pill active'; badge.textContent = '加载中…'; }
+  }
+  if (info) {
+    const mShow = st.resolved_model || '尚未下载模型';
+    const recent = Array.isArray(st.recent_latencies_ms) ? st.recent_latencies_ms : [];
+    const latPart = recent.length > 0
+      ? ` · 近${recent.length}次均耗 ${st.avg_latency_ms}ms（末次 ${st.last_latency_ms}ms）`
+      : '';
+    const errPart = st.last_error ? ` · <span style="color:var(--danger)">${escHtml(st.last_error)}</span>` : '';
+    info.innerHTML = `${escHtml(mShow)} · 累计建议 ${st.requests_ok || 0} 次${latPart}${errPart}`;
+  }
+}
+
+async function refreshTypingStats(showToast = false) {
+  try {
+    const r = await fetch('/api/typing_stats');
+    const d = await r.json();
+    if (d && d.ok && d.typing_stats) {
+      TYPING_STATS = d.typing_stats;
+      renderHome();
+      if (showToast) {
+        const ts = TYPING_STATS;
+        toast(`累计已输入 ${Number(ts.total_chars_all_devices || 0).toLocaleString()} 字（共 ${ts.device_count || 1} 台设备）`);
+      }
+    }
+  } catch (_) {}
+}
+
 function downloadOrManagePhase3() {
   const st = PHASE3_AI_STATUS || {};
+  const variant = getSelectedPhase3Variant();
   const downloaded = !!(st.model_downloaded && st.vocab_downloaded);
-  const catAsset = getPhase3CatalogAsset();
+  const catAsset = getPhase3CatalogAsset(variant);
   const hasUpdate = downloaded && !!(catAsset && catAsset.has_update);
-  if (!downloaded) { downloadPhase3Ai(false); return; }
-  if (hasUpdate) { downloadPhase3Ai(true); return; }
+  if (!downloaded) { downloadPhase3Ai(false, variant, true); return; }
+  if (hasUpdate) { downloadPhase3Ai(true, variant, true); return; }
   switchTab('resources');
   setResourceSubTab('models');
 }
 
-async function togglePhase3AiFromCatalog(enable) {
+async function togglePhase3AiFromCatalog(enable, variantArg) {
   const base = PHASE3_AI_CFG || {};
+  const variant = variantArg
+    ? normalizePhase3Variant(variantArg)
+    : normalizePhase3Variant(base.model_variant);
   const payload = {
     enabled: !!enable,
+    model_variant: variant,
     model_path: (base.model_path || '').trim(),
     server_bin_path: '',
     endpoint_url: '',
@@ -1442,7 +1630,7 @@ async function togglePhase3AiFromCatalog(enable) {
     });
     const d = await r.json();
     if (d.ok) {
-      toast(enable ? '已启用端侧 AI 建议' : '已停用端侧 AI 建议');
+      toast(enable ? (variantArg ? `已启用 ${variant.toUpperCase()} 端侧 AI 模型` : '已启用端侧 AI 建议') : '已停用端侧 AI 建议');
       await refreshPhase3Ai();
     } else {
       toast(d.error || '操作失败', true);
@@ -1452,12 +1640,12 @@ async function togglePhase3AiFromCatalog(enable) {
   }
 }
 
-async function downloadPhase3Ai(force) {
-  if (PHASE3_DOWNLOADING) return;
-  PHASE3_DOWNLOADING = true;
+async function downloadPhase3Ai(force, variantArg, enableAfter = true) {
+  const variant = normalizePhase3Variant(variantArg || getSelectedPhase3Variant());
+  const key = phase3RelPathForVariant(variant);
+  if (ACTIVE_DOWNLOADS.has(key)) return;
   DOCK_DISMISSED = false;
-  const key = 'models/zime_nlm_14m_int8.znlm';
-  RETRY_ACTIONS.set(key, () => downloadPhase3Ai(force));
+  RETRY_ACTIONS.set(key, () => downloadPhase3Ai(force, variant, enableAfter));
   ACTIVE_DOWNLOADS.add(key);
   renderDictPacks();
   refreshPhase3Ai();
@@ -1465,33 +1653,40 @@ async function downloadPhase3Ai(force) {
     const r = await fetch('/api/ai/download', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ force: !!force, enable: true }),
+      body: JSON.stringify({ force: !!force, enable: !!enableAfter, variant }),
     });
     const d = await r.json();
     if (d.ok) {
       if (d.catalog) CATALOG = d.catalog;
-      toast('端侧神经语言模型已下载并启用');
+      const label = variant.toUpperCase();
+      toast(force
+        ? (enableAfter ? `${label} 端侧神经语言模型已更新并重载` : `${label} 端侧神经语言模型已更新至最新版`)
+        : `${label} 端侧神经语言模型已下载并启用`);
     } else {
       toast('模型下载失败: ' + (d.error || '未知错误'), true);
     }
   } catch (e) {
     toast('模型下载失败: ' + e.message, true);
   } finally {
-    PHASE3_DOWNLOADING = false;
     ACTIVE_DOWNLOADS.delete(key);
     await refreshPhase3Ai();
     fetchDownloadSnapshot();
   }
 }
 
-async function deletePhase3Ai() {
-  if (PHASE3_DOWNLOADING) return;
+async function deletePhase3Ai(variantArg) {
+  const variant = normalizePhase3Variant(variantArg || getSelectedPhase3Variant());
+  if (isPhase3VariantDownloading(variant)) return;
   try {
-    const r = await fetch('/api/ai/delete', { method: 'POST' });
+    const r = await fetch('/api/ai/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ variant }),
+    });
     const d = await r.json();
     if (d.ok) {
       if (d.catalog) CATALOG = d.catalog;
-      toast('已删除本地 AI 模型');
+      toast(`已删除本地 ${variant.toUpperCase()} AI 模型`);
       await refreshPhase3Ai();
     } else {
       toast(d.error || '删除失败', true);
@@ -1504,6 +1699,7 @@ async function deletePhase3Ai() {
 async function savePhase3Ai() {
   const payload = {
     enabled: !!(document.getElementById('chkPhase3Enabled') || {}).checked,
+    model_variant: getSelectedPhase3Variant(),
     model_path: ((document.getElementById('inpPhase3Model') || {}).value || '').trim(),
     server_bin_path: '',
     endpoint_url: '',
@@ -1950,27 +2146,29 @@ function renderDictPacks() {
       const slotFor = item => {
         const id = String(item.id || '');
         const p = String(item.path || '');
-        if (p.toLowerCase().endsWith('.znlm') || id === 'zime_nlm_14m_int8') return ['phase3_nlm', '✦', 'AI 模型'];
+        if (p.toLowerCase().endsWith('.znlm') || id.startsWith('zime_nlm_')) return ['phase3_nlm', '✦', 'AI 模型'];
         if (id.includes('char')) return ['char_lm_bin', '字', '字级 3-gram'];
         if (id.includes('corpus') || p.endsWith('.txt')) return ['corpus_path', '文', '文本回退'];
         return ['lm_bin', '词', '词级 3-gram'];
       };
+      const activeAiVariant = normalizePhase3Variant(PHASE3_AI_CFG && PHASE3_AI_CFG.model_variant);
       ngEl.innerHTML = combined.map(item => {
         const [slot, ico, slotLbl] = slotFor(item);
         const rel = String(item.path || '').replace(/\\/g, '/');
         const isPhase3Nlm = slot === 'phase3_nlm';
+        const nlmVariant = isPhase3Nlm ? phase3VariantForItem(item) : null;
         const lp = normPath(item.local_path);
         const curVal = !isPhase3Nlm ? normPath(CFG[slot] || '') : '';
         const active = isPhase3Nlm
-          ? (!!item.downloaded && !!(PHASE3_AI_CFG && PHASE3_AI_CFG.enabled))
+          ? (!!item.downloaded && !!(PHASE3_AI_CFG && PHASE3_AI_CFG.enabled) && activeAiVariant === nlmVariant)
           : (!!curVal && (curVal === lp || curVal === normPath(rel) || curVal.endsWith('/' + normPath(rel))));
         const hasUpd = !!item.downloaded && !!item.has_update;
-        const dlBusy = ACTIVE_DOWNLOADS.has(rel) || (isPhase3Nlm && PHASE3_DOWNLOADING) || !!activeDownloadForRel(rel);
+        const dlBusy = ACTIVE_DOWNLOADS.has(rel) || !!activeDownloadForRel(rel);
         const opBusy = ACTIVE_LOCAL_OPS.has(rel);
         const busy = dlBusy || opBusy;
         const updBtn = hasUpd
           ? (isPhase3Nlm
-              ? `<button class="btn btn-sm btn-amber" ${busy ? 'disabled' : ''} onclick="downloadPhase3Ai(true)">更新</button>`
+              ? `<button class="btn btn-sm btn-amber" ${busy ? 'disabled' : ''} onclick="downloadPhase3Ai(true, ${jsArg(nlmVariant)}, ${active ? 'true' : 'false'})">更新</button>`
               : (active
                   ? `<button class="btn btn-sm btn-amber" ${busy ? 'disabled' : ''} onclick="configNgram(${jsArg(rel)}, ${jsArg(slot)}, true, true, true)">更新</button>`
                   : `<button class="btn btn-sm btn-amber" ${busy ? 'disabled' : ''} onclick="downloadPackAsset(${jsArg(rel)}, true)">更新</button>`))
@@ -1978,11 +2176,11 @@ function renderDictPacks() {
         const actionBtns = isPhase3Nlm
           ? `${updBtn}
              ${active
-               ? `<button class="btn btn-sm btn-danger" ${busy ? 'disabled' : ''} onclick="togglePhase3AiFromCatalog(false)">停用</button>`
+               ? `<button class="btn btn-sm btn-danger" ${busy ? 'disabled' : ''} onclick="togglePhase3AiFromCatalog(false, ${jsArg(nlmVariant)})">停用</button>`
                : (item.downloaded
-                   ? `<button class="btn btn-sm btn-primary" ${busy ? 'disabled' : ''} onclick="togglePhase3AiFromCatalog(true)">启用</button>`
-                   : `<button class="btn btn-sm btn-primary" ${busy ? 'disabled' : ''} onclick="downloadPhase3Ai(false)">${dlBusy ? '下载中…' : '下载并启用'}</button>`)}
-             ${item.downloaded && !active ? `<button class="btn btn-sm btn-ghost" ${busy ? 'disabled' : ''} onclick="deletePhase3Ai()">删除</button>` : ''}`
+                   ? `<button class="btn btn-sm btn-primary" ${busy ? 'disabled' : ''} onclick="togglePhase3AiFromCatalog(true, ${jsArg(nlmVariant)})">启用</button>`
+                   : `<button class="btn btn-sm btn-primary" ${busy ? 'disabled' : ''} onclick="downloadPhase3Ai(false, ${jsArg(nlmVariant)}, true)">${dlBusy ? '下载中…' : '下载并启用'}</button>`)}
+             ${item.downloaded && !active ? `<button class="btn btn-sm btn-ghost" ${busy ? 'disabled' : ''} onclick="deletePhase3Ai(${jsArg(nlmVariant)})">删除</button>` : ''}`
           : `${updBtn}
              ${active
                ? `<button class="btn btn-sm btn-danger" ${busy ? 'disabled' : ''} onclick="configNgram(${jsArg(rel)}, ${jsArg(slot)}, false, false, true)">停用</button>`

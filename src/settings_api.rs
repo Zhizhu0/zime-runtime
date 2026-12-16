@@ -147,10 +147,22 @@ fn handle_http(
                     "presets": mgr.packs_presets(),
                     "catalog": mgr.packs_catalog(),
                     "ai_status": mgr.ai_status(),
+                    "typing_stats": mgr.typing_stats_snapshot(),
                     "ui_hash": settings_ui_hash(),
                 })
             } else {
                 serde_json::json!({ "error": "engine lock failed" })
+            };
+            write_json(&mut stream, "200 OK", &json);
+        }
+        ("GET", "/api/typing_stats") => {
+            let json = if let Ok(mgr) = engine.lock() {
+                serde_json::json!({
+                    "ok": true,
+                    "typing_stats": mgr.typing_stats_snapshot(),
+                })
+            } else {
+                serde_json::json!({ "ok": false, "error": "engine lock failed" })
             };
             write_json(&mut stream, "200 OK", &json);
         }
@@ -203,37 +215,60 @@ fn handle_http(
                 .get("enable")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
+            let req_variant = parsed
+                .get("variant")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             // Release engine lock BEFORE network I/O so typing never blocks.
             let packs_root_res = engine
                 .lock()
                 .map_err(|_| "lock error".to_string())
-                .map(|mgr| mgr.packs_root());
-            let res = packs_root_res.and_then(|packs_root| {
-                let model_path = packs::ensure_remote_file(
-                    &packs_root,
-                    crate::phase3_ai::DEFAULT_NLM_MODEL_REL,
-                    force,
-                )?;
+                .map(|mgr| {
+                    let var = req_variant
+                        .clone()
+                        .unwrap_or_else(|| mgr.ai_settings().model_variant);
+                    (mgr.packs_root(), var)
+                });
+            let res = packs_root_res.and_then(|(packs_root, variant)| {
+                let norm_variant =
+                    crate::phase3_ai::normalize_model_variant(&variant).to_string();
+                let model_rel = crate::phase3_ai::nlm_model_rel_for_variant(&norm_variant);
+                let model_path = packs::ensure_remote_file(&packs_root, model_rel, force)?;
                 let vocab_path = packs::ensure_remote_file(
                     &packs_root,
                     crate::phase3_ai::DEFAULT_NLM_VOCAB_REL,
                     force,
                 )?;
-                packs::mark_download_applying(
-                    &packs_root,
-                    crate::phase3_ai::DEFAULT_NLM_MODEL_REL,
-                    "正在加载神经模型...",
-                );
-                let catalog = packs::load_manifest_catalog(&packs_root);
                 let mut mgr = engine.lock().map_err(|_| "lock error".to_string())?;
-                let reload_res = mgr.reload_ai_model(auto_enable);
-                packs::finish_download_apply(
-                    &packs_root,
-                    crate::phase3_ai::DEFAULT_NLM_MODEL_REL,
-                    reload_res.is_ok(),
-                    if reload_res.is_ok() { "下载并启用完成" } else { "模型加载失败" },
-                );
-                reload_res?;
+                let cur_variant =
+                    crate::phase3_ai::normalize_model_variant(&mgr.ai_settings().model_variant);
+                let should_switch_variant = auto_enable && req_variant.is_some();
+                let should_reload = auto_enable || cur_variant == norm_variant;
+                if should_switch_variant {
+                    let mut ai_cfg = mgr.ai_settings();
+                    ai_cfg.model_variant = norm_variant.clone();
+                    let _ = mgr.set_ai_settings(ai_cfg);
+                }
+                if should_reload {
+                    packs::mark_download_applying(&packs_root, model_rel, "正在加载神经模型...");
+                    let reload_res = mgr.reload_ai_model(auto_enable);
+                    packs::finish_download_apply(
+                        &packs_root,
+                        model_rel,
+                        reload_res.is_ok(),
+                        if reload_res.is_ok() {
+                            if auto_enable {
+                                "下载并启用完成"
+                            } else {
+                                "更新并重载完成"
+                            }
+                        } else {
+                            "模型加载失败"
+                        },
+                    );
+                    reload_res?;
+                }
+                let catalog = packs::load_manifest_catalog(&packs_root);
                 Ok((
                     model_path.to_string_lossy().to_string(),
                     vocab_path.to_string_lossy().to_string(),
@@ -263,20 +298,25 @@ fn handle_http(
             }
         }
         ("POST", "/api/ai/delete") => {
+            let parsed: serde_json::Value = serde_json::from_str(&body_str).unwrap_or_default();
+            let req_variant = parsed
+                .get("variant")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             let res = engine
                 .lock()
                 .map_err(|_| "lock error".to_string())
                 .and_then(|mut mgr| {
                     let packs_root = mgr.packs_root();
-                    let _ = packs::delete_local_file(
-                        &packs_root,
-                        crate::phase3_ai::DEFAULT_NLM_MODEL_REL,
-                    )?;
-                    let _ = packs::delete_local_file(
-                        &packs_root,
-                        crate::phase3_ai::DEFAULT_NLM_VOCAB_REL,
-                    )?;
-                    mgr.reload_ai_model(false)?;
+                    let cur_variant =
+                        crate::phase3_ai::normalize_model_variant(&mgr.ai_settings().model_variant);
+                    let variant = req_variant.unwrap_or_else(|| cur_variant.to_string());
+                    let norm_variant = crate::phase3_ai::normalize_model_variant(&variant);
+                    let model_rel = crate::phase3_ai::nlm_model_rel_for_variant(norm_variant);
+                    let _ = packs::delete_local_file(&packs_root, model_rel)?;
+                    if norm_variant == cur_variant {
+                        mgr.reload_ai_model(false)?;
+                    }
                     Ok((mgr.ai_settings(), mgr.ai_status(), mgr.packs_catalog()))
                 });
             match res {
@@ -1324,6 +1364,8 @@ fn input_state_snapshot(engine: &SharedRuntime) -> serde_json::Value {
             "inline_setting_candidates": inp.inline_setting_candidates,
             "passthrough": mgr.is_passthrough(),
             "mode_badge": mgr.active_mode_badge(),
+            "loading": mgr.is_loading(),
+            "ready": mgr.is_ready_for_input(),
             "ui_hash": settings_ui_hash(),
         })
     } else {
@@ -1381,6 +1423,7 @@ fn handle_sse_stream(mut stream: TcpStream, engine: SharedRuntime) {
                 let mut need_config = false;
                 let mut need_boot = false;
                 let mut need_progress = false;
+                let mut need_live_stats = false;
                 let mut logs_cleared = false;
                 let mut log_lines: Vec<String> = Vec::new();
 
@@ -1394,6 +1437,7 @@ fn handle_sse_stream(mut stream: TcpStream, engine: SharedRuntime) {
                         log_lines.clear();
                     }
                     BusEvent::DownloadProgress => need_progress = true,
+                    BusEvent::LiveStatsUpdated => need_live_stats = true,
                 };
                 absorb(first_ev);
                 while let Ok(more) = sub.try_recv() {
@@ -1455,6 +1499,20 @@ fn handle_sse_stream(mut stream: TcpStream, engine: SharedRuntime) {
                     }
                 }
 
+                if need_live_stats {
+                    let payload = if let Ok(mgr) = engine.lock() {
+                        serde_json::json!({
+                            "ok": true,
+                            "typing_stats": mgr.typing_stats_snapshot(),
+                            "ai_status": mgr.ai_status(),
+                        })
+                    } else {
+                        serde_json::json!({ "ok": false })
+                    };
+                    if !write_sse_event(&mut stream, "live_stats", &payload) {
+                        break;
+                    }
+                }
                 if logs_cleared {
                     if !write_sse_event(&mut stream, "logs_cleared", &serde_json::json!({})) {
                         break;

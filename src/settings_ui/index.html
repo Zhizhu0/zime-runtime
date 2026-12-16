@@ -507,6 +507,28 @@
             </div>
           </div>
 
+          <div class="field-row" style="margin:10px 0 8px 0">
+            <div>
+              <div class="field-label">模型版本</div>
+              <div class="field-hint">14M 极速低延迟 · 28M 上下文消歧更强</div>
+            </div>
+            <select id="selPhase3Size" onchange="savePhase3Ai()" style="min-width:210px">
+              <option value="14m">14M 极速版（轻量低延迟）</option>
+              <option value="28m">28M 增强版（更聪明 · 推荐）</option>
+            </select>
+          </div>
+
+          <div class="field-row" style="margin:0 0 8px 0">
+            <div>
+              <div class="field-label">量化精度</div>
+              <div class="field-hint">Q4_0 体积减半且易常驻 L3 缓存 · INT8 全精度无损</div>
+            </div>
+            <select id="selPhase3Quant" onchange="savePhase3Ai()" style="min-width:210px">
+              <option value="q4">Q4_0 4-bit（省内存·28M 强推）</option>
+              <option value="int8">INT8 8-bit（全精度）</option>
+            </select>
+          </div>
+
           <div class="ai-status-line" id="phase3AiStatusText">自动探测已下载模型</div>
 
           <div class="ai-actions-row">

@@ -9,6 +9,7 @@ use crate::phase3_ai::{
     Phase3NlmEngine,
 };
 use crate::shortcuts::{KeyCode, ModifierKey, Modifiers, ShortcutAction, ShortcutTracker};
+use crate::typing_stats::{TypingStatsSnapshot, TypingStatsStore};
 use crate::user_store::UserProfileManager;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -209,16 +210,17 @@ pub struct ZimeRuntime {
     /// Cross-sentence sliding window of the latest ~50 committed characters (preserved across
     /// idle `Enter` sends in chat apps and focus bounces; expires after `RECENT_COMMITTED_TTL`).
     recent_committed: String,
-    last_commit_time: Instant,
+    last_commit_time: Option<Instant>,
     active_right_context: String,
-    last_activity: Instant,
-    last_key_time: Instant,
+    last_activity: Option<Instant>,
+    last_key_time: Option<Instant>,
     event_notifier: Option<Arc<dyn Fn(RuntimeEvent) + Send + Sync>>,
     context_trigger: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     nlm_engine: Arc<Phase3NlmEngine>,
     ai_generation_id: u64,
     ai_suggestion: Option<ActiveAiSuggestion>,
     pending_hard_snapshot: Option<HardExampleSnapshot>,
+    typing_stats: TypingStatsStore,
 }
 
 impl ZimeRuntime {
@@ -367,6 +369,7 @@ impl ZimeRuntime {
         if !pre.assets.emoji_mapper.is_empty() {
             context_mgr.set_emoji_mapper(Some(Arc::new(pre.assets.emoji_mapper.clone())));
         }
+        let typing_stats = TypingStatsStore::load_or_create(&app_root);
         let nlm_engine = Phase3NlmEngine::new(
             app_root.clone(),
             packs_root.clone(),
@@ -398,16 +401,17 @@ impl ZimeRuntime {
             rolling_left: String::new(),
             immediate_left_tail: String::new(),
             recent_committed: String::new(),
-            last_commit_time: Instant::now() - RECENT_COMMITTED_TTL,
+            last_commit_time: None,
             active_right_context: String::new(),
-            last_activity: Instant::now() - Duration::from_secs(60),
-            last_key_time: Instant::now() - Duration::from_secs(60),
+            last_activity: None,
+            last_key_time: None,
             event_notifier: None,
             context_trigger: None,
             nlm_engine,
             ai_generation_id: 0,
             ai_suggestion: None,
             pending_hard_snapshot: None,
+            typing_stats,
         }
     }
 
@@ -548,11 +552,13 @@ impl ZimeRuntime {
     }
 
     pub fn is_recently_typing(&self) -> bool {
-        self.last_key_time.elapsed() < Duration::from_millis(900)
+        self.last_key_time
+            .map_or(false, |t| t.elapsed() < Duration::from_millis(900))
     }
 
     pub fn is_active_recently(&self) -> bool {
-        self.last_activity.elapsed() < Duration::from_secs(15)
+        self.last_activity
+            .map_or(false, |t| t.elapsed() < Duration::from_secs(15))
     }
 
     pub fn has_left_context(&self) -> bool {
@@ -560,7 +566,7 @@ impl ZimeRuntime {
     }
 
     pub fn touch_activity(&mut self) {
-        self.last_activity = Instant::now();
+        self.last_activity = Some(Instant::now());
     }
 
     pub fn update_caret(&mut self, caret: [i32; 4]) {
@@ -596,7 +602,9 @@ impl ZimeRuntime {
     /// Snapshot of the cross-sentence recently committed text (up to 50 chars) if not expired.
     pub fn recent_committed_snapshot(&self) -> String {
         if self.recent_committed.is_empty()
-            || self.last_commit_time.elapsed() > RECENT_COMMITTED_TTL
+            || self
+                .last_commit_time
+                .map_or(true, |t| t.elapsed() > RECENT_COMMITTED_TTL)
         {
             String::new()
         } else {
@@ -1075,10 +1083,13 @@ impl ZimeRuntime {
                 None => 0,
             }
         };
-        let raw_display = self.comp.formatted_preedit_for_candidate(
+        let raw_display = self.comp.formatted_preedit_for_candidate_with_options(
             highlighted_core_idx,
             '\'',
             self.config.engine.syllable_separator,
+            Some(self.keyboard_layout()),
+            Some(self.engine.sp_decoder()),
+            self.config.input.shuangpin_show_full_pinyin,
         );
         let preedit = format!("{}{}", committed_prefix, raw_display);
         let all = self.comp.all_candidates();
@@ -1299,7 +1310,10 @@ impl ZimeRuntime {
         if text.is_empty() {
             return;
         }
-        if self.last_commit_time.elapsed() > RECENT_COMMITTED_TTL {
+        if self
+            .last_commit_time
+            .map_or(true, |t| t.elapsed() > RECENT_COMMITTED_TTL)
+        {
             self.recent_committed.clear();
         }
         self.recent_committed.push_str(text);
@@ -1310,12 +1324,14 @@ impl ZimeRuntime {
                 self.recent_committed.drain(..bidx);
             }
         }
-        self.last_commit_time = Instant::now();
+        self.last_commit_time = Some(Instant::now());
     }
 
     fn append_recent_committed_boundary(&mut self) {
         if self.recent_committed.is_empty()
-            || self.last_commit_time.elapsed() > RECENT_COMMITTED_TTL
+            || self
+                .last_commit_time
+                .map_or(true, |t| t.elapsed() > RECENT_COMMITTED_TTL)
         {
             return;
         }
@@ -1386,6 +1402,7 @@ impl ZimeRuntime {
             if text.is_empty() {
                 None
             } else {
+                self.typing_stats.record_commit(&text);
                 Some(text)
             }
         } else {
@@ -1503,6 +1520,21 @@ impl ZimeRuntime {
         log_line(
             "MODE",
             &format!("Inline setting candidates -> {}", enabled),
+        );
+        self.emit(RuntimeEvent::ConfigChanged);
+        self.emit(RuntimeEvent::ModeChanged);
+        self.emit(RuntimeEvent::CandidateChanged);
+    }
+
+    pub fn set_shuangpin_show_full_pinyin(&mut self, enabled: bool) {
+        if self.config.input.shuangpin_show_full_pinyin == enabled {
+            return;
+        }
+        self.config.input.shuangpin_show_full_pinyin = enabled;
+        self.persist_current_config();
+        log_line(
+            "MODE",
+            &format!("Shuangpin show full pinyin -> {}", enabled),
         );
         self.emit(RuntimeEvent::ConfigChanged);
         self.emit(RuntimeEvent::ModeChanged);
@@ -1984,7 +2016,7 @@ impl ZimeRuntime {
             };
         }
 
-        self.last_key_time = Instant::now();
+        self.last_key_time = Some(Instant::now());
 
         if self.loading {
             return self.process_key_while_loading(key, ch_str, mods);
@@ -2570,7 +2602,8 @@ impl ZimeRuntime {
         }
     }
 
-    fn commit_outcome(&self, text: String) -> KeyOutcome {
+    fn commit_outcome(&mut self, text: String) -> KeyOutcome {
+        self.typing_stats.record_commit(&text);
         KeyOutcome {
             eaten: true,
             commit: Some(text),
@@ -2581,11 +2614,16 @@ impl ZimeRuntime {
         }
     }
 
+    /// Return aggregated multi-device typing statistics snapshot (persisted in `data/typing_stats.json`).
+    pub fn typing_stats_snapshot(&self) -> TypingStatsSnapshot {
+        self.typing_stats.snapshot()
+    }
+
     // ---- Touch / Soft-Keyboard Decoding ----
 
     pub fn push_soft_touch(&mut self, touch: RuntimeTouch) -> KeyOutcome {
         self.touch_activity();
-        self.last_key_time = Instant::now();
+        self.last_key_time = Some(Instant::now());
         if !self.is_ready_for_input() {
             return KeyOutcome {
                 eaten: false,
@@ -4311,5 +4349,19 @@ mod tests {
         assert!((rec["ai_margin"].as_f64().unwrap() - 1.1).abs() < 1e-6);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cold_boot_timestamps_start_unset_without_instant_underflow() {
+        let mut rt = make_test_runtime();
+        assert!(!rt.is_recently_typing());
+        assert!(!rt.is_active_recently());
+        assert!(rt.recent_committed_snapshot().is_empty());
+
+        rt.touch_activity();
+        assert!(rt.is_active_recently());
+
+        rt.append_recent_committed("你好");
+        assert_eq!(rt.recent_committed_snapshot(), "你好");
     }
 }
