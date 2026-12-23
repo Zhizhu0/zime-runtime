@@ -1083,13 +1083,14 @@ impl ZimeRuntime {
                 None => 0,
             }
         };
-        let raw_display = self.comp.formatted_preedit_for_candidate_with_options(
+        let raw_display = self.comp.formatted_preedit_for_candidate_with_correction(
             highlighted_core_idx,
             '\'',
             self.config.engine.syllable_separator,
             Some(self.keyboard_layout()),
             Some(self.engine.sp_decoder()),
             self.config.input.shuangpin_show_full_pinyin,
+            self.config.input.show_corrected_preedit,
         );
         let preedit = format!("{}{}", committed_prefix, raw_display);
         let all = self.comp.all_candidates();
@@ -1541,6 +1542,18 @@ impl ZimeRuntime {
         self.emit(RuntimeEvent::CandidateChanged);
     }
 
+    pub fn set_show_corrected_preedit(&mut self, enabled: bool) {
+        if self.config.input.show_corrected_preedit == enabled {
+            return;
+        }
+        self.config.input.show_corrected_preedit = enabled;
+        self.persist_current_config();
+        log_line("MODE", &format!("Show corrected preedit -> {}", enabled));
+        self.emit(RuntimeEvent::ConfigChanged);
+        self.emit(RuntimeEvent::ModeChanged);
+        self.emit(RuntimeEvent::CandidateChanged);
+    }
+
     fn execute_shortcut_action(&mut self, action: ShortcutAction, eat: bool) -> KeyOutcome {
         let commit = match action {
             ShortcutAction::ToggleInputMode => self.toggle_passthrough(),
@@ -1697,11 +1710,15 @@ impl ZimeRuntime {
             '?' => Some(&["？"]),
             '!' => Some(&["！"]),
             ':' => Some(&["："]),
+            ';' => Some(&["；"]),
             _ => None,
         }
     }
 
     fn is_symbol_trigger(&self, ch: char) -> bool {
+        if !self.config.engine.channels.symbol.enabled {
+            return false;
+        }
         let mut buf = [0u8; 4];
         let s = ch.encode_utf8(&mut buf);
         self.config
@@ -1720,7 +1737,12 @@ impl ZimeRuntime {
         if !self.is_chinese_punctuation_active() {
             return false;
         }
-        if ch.is_ascii_alphanumeric() || ch.is_whitespace() || ch.is_control() || ch == ';' {
+        if ch.is_ascii_alphanumeric() || ch.is_whitespace() || ch.is_control() {
+            return false;
+        }
+        // Only hold `;` for multi-symbol composition when the symbol channel is enabled
+        // and `;` is actively mapped in `symbol_map`.
+        if ch == ';' && self.is_symbol_trigger(';') {
             return false;
         }
         self.is_symbol_trigger(ch) || Self::default_zh_idle_punctuation(ch).is_some()
@@ -1729,8 +1751,14 @@ impl ZimeRuntime {
     fn resolve_direct_idle_punctuation(&mut self, ch: char) -> Option<String> {
         let mut buf = [0u8; 4];
         let s = ch.encode_utf8(&mut buf);
-        let syms_owned: Vec<String> = if let Some(list) = self.config.engine.symbol_map.get(s) {
-            list.clone()
+        let syms_owned: Vec<String> = if self.config.engine.channels.symbol.enabled {
+            if let Some(list) = self.config.engine.symbol_map.get(s) {
+                list.clone()
+            } else if let Some(def) = Self::default_zh_idle_punctuation(ch) {
+                def.iter().map(|x| (*x).to_string()).collect()
+            } else {
+                return None;
+            }
         } else if let Some(def) = Self::default_zh_idle_punctuation(ch) {
             def.iter().map(|x| (*x).to_string()).collect()
         } else {
@@ -1775,9 +1803,6 @@ impl ZimeRuntime {
             // In English punctuation mode, ANY non-control printable punctuation key (including
             // `,`, `.`, `;`, etc.) commits composition + appends the literal English punctuation!
             return true;
-        }
-        if ch == ';' {
-            return false;
         }
         !self.is_symbol_trigger(ch)
     }
@@ -1955,7 +1980,7 @@ impl ZimeRuntime {
             if self.is_forced_english_punctuation(key, ch) {
                 return false;
             }
-            if ch == ';' {
+            if ch == ';' && self.is_symbol_trigger(';') {
                 return self.is_chinese_punctuation_active();
             }
             return self.is_direct_idle_punctuation(ch);
@@ -1965,7 +1990,7 @@ impl ZimeRuntime {
         if self.is_forced_english_punctuation(key, ch) || self.is_period_after_digit_english(ch) {
             return true;
         }
-        if ch == ';' || self.is_syllable_separator(ch) || self.is_symbol_trigger(ch) {
+        if self.is_syllable_separator(ch) || self.is_symbol_trigger(ch) {
             return true;
         }
         self.is_direct_commit_punctuation_while_composing(ch)
@@ -4363,5 +4388,45 @@ mod tests {
 
         rt.append_recent_committed("你好");
         assert_eq!(rt.recent_committed_snapshot(), "你好");
+    }
+
+    #[test]
+    fn semicolon_outputs_chinese_semicolon_when_symbol_disabled_or_unmapped() {
+        let mut rt = make_test_runtime();
+        let mods = Modifiers::default();
+
+        // 1) Symbol channel enabled + `;` in symbol_map -> enters symbol composition mode
+        rt.config.engine.channels.symbol.enabled = true;
+        rt.config
+            .engine
+            .symbol_map
+            .insert(";".to_string(), vec!["，".into(), "。".into()]);
+        assert!(rt.should_eat_key(KeyCode::Semicolon, ";", mods));
+        assert!(!rt.is_direct_idle_punctuation(';'));
+
+        // 2) Symbol channel disabled (even if `;` remains in symbol_map) -> outputs `；` directly
+        rt.config.engine.channels.symbol.enabled = false;
+        assert!(rt.is_direct_idle_punctuation(';'));
+        assert!(rt.should_eat_key(KeyCode::Semicolon, ";", mods));
+        let out = rt.process_key(KeyCode::Semicolon, ";", mods);
+        assert!(out.eaten);
+        assert_eq!(out.commit.as_deref(), Some("；"));
+        assert!(out.preedit.is_none());
+
+        // In English punctuation mode, `;` passes through idle
+        rt.config.input.punctuation_mode = PunctuationMode::English;
+        assert!(!rt.should_eat_key(KeyCode::Semicolon, ";", mods));
+        assert!(!rt.is_direct_idle_punctuation(';'));
+
+        // 3) Symbol channel enabled + `;` removed from symbol_map -> outputs `；` directly
+        rt.config.input.punctuation_mode = PunctuationMode::Chinese;
+        rt.config.engine.channels.symbol.enabled = true;
+        rt.config.engine.symbol_map.remove(";");
+        assert!(rt.is_direct_idle_punctuation(';'));
+        assert!(rt.is_direct_commit_punctuation_while_composing(';'));
+        let out2 = rt.process_key(KeyCode::Semicolon, ";", mods);
+        assert!(out2.eaten);
+        assert_eq!(out2.commit.as_deref(), Some("；"));
+        assert!(out2.preedit.is_none());
     }
 }

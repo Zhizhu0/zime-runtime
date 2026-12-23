@@ -12,12 +12,14 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+use zime_runtime::zime_core::dict_pack::{DictPackEntryConfig, DictPackIndex, DictPackManager};
 use zime_runtime::zime_core::user_model::{UserLexiconView, UserProfile};
 use zime_runtime::zime_core::{
-    simulate_keystrokes, ByteBuffer, Candidate, ContextHint, DecodeResources, EngineConfig,
-    InputMode, InputToken, NeuralDecodeCtx, NoiseConfig, SplitMix64, ZimeEngine, ZimeNeuralLM,
-    ZimeTokenizer,
+    simulate_keystrokes, ByteBuffer, Candidate, ContextHint, DecodeResources, DecoderHistory,
+    EngineConfig, InputMode, InputToken, NeuralDecodeCtx, NoiseConfig, SegmentDetail, SplitMix64,
+    ZimeEngine, ZimeNeuralLM, ZimeTokenizer,
 };
+use zime_runtime::user_store::UserProfileManager;
 use zime_runtime::{load_engine_config_file, AssetLoader};
 
 #[derive(Debug, Deserialize)]
@@ -25,6 +27,17 @@ struct UserDictItem {
     word: String,
     #[serde(default = "default_count")]
     count: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct HistoryStep {
+    #[serde(default)]
+    keys: Option<String>,
+    #[serde(default)]
+    mode: Option<InputMode>,
+    #[serde(default)]
+    left: String,
+    text: String,
 }
 
 fn default_count() -> u32 {
@@ -45,6 +58,8 @@ struct RawCase {
     coords: Option<Vec<[f64; 2]>>,
     #[serde(default)]
     user_dict: Option<Vec<UserDictItem>>,
+    #[serde(default)]
+    history_steps: Option<Vec<HistoryStep>>,
     #[serde(default)]
     page: String,
     #[serde(default)]
@@ -69,9 +84,16 @@ struct PreparedCase {
     top8_hit: bool,
 }
 
-fn build_engine(packs_root: &Path) -> std::sync::Arc<ZimeEngine> {
-    let cfg_path = packs_root.join("configs").join("default_config.json");
-    let mut cfg: EngineConfig = load_engine_config_file(&cfg_path).expect("load default_config");
+fn build_engine(
+    packs_root: &Path,
+    config_override: Option<&Path>,
+    with_packs: bool,
+    enable_fuzzy: bool,
+) -> (std::sync::Arc<ZimeEngine>, DictPackManager, bool) {
+    let cfg_path = config_override
+        .map(PathBuf::from)
+        .unwrap_or_else(|| packs_root.join("configs").join("default_config.json"));
+    let mut cfg: EngineConfig = load_engine_config_file(&cfg_path).expect("load engine config");
     let remap = |orig: &str, dirs: &[&str]| -> String {
         let p = Path::new(orig);
         if p.is_file() {
@@ -106,12 +128,41 @@ fn build_engine(packs_root: &Path) -> std::sync::Arc<ZimeEngine> {
     if let Some(ref mut cp) = cfg.corpus_path {
         *cp = remap(cp, &["ngram", "data"]);
     }
-    AssetLoader::load_all(cfg, packs_root)
-        .expect("load ZimeEngine")
-        .engine
+    if enable_fuzzy {
+        cfg.typo.fuzzy_enabled = true;
+    }
+    if with_packs {
+        cfg.dict_packs.enabled = true;
+        let default_domain_packs = [
+            "basic_common_phrases.dict.yaml",
+            "cs_ai_dev.dict.yaml",
+            "zh_en_mixed.dict.yaml",
+            "internet_digital_acg.dict.yaml",
+            "science_engineering.dict.yaml",
+        ];
+        for fname in default_domain_packs {
+            let p = packs_root.join("dicts").join("domains").join(fname);
+            if p.is_file() {
+                cfg.dict_packs.packs.push(DictPackEntryConfig {
+                    id: fname.trim_end_matches(".dict.yaml").to_string(),
+                    path: p.to_string_lossy().into_owned(),
+                    enabled: true,
+                    boost: cfg.dict_packs.default_boost,
+                });
+            }
+        }
+    }
+    let has_packs = cfg.dict_packs.enabled && !cfg.dict_packs.packs.is_empty();
+    let loaded = AssetLoader::load_all(cfg, packs_root).expect("load ZimeEngine");
+    (loaded.engine, loaded.dict_packs, has_packs)
 }
 
-fn prepare_cases(engine: &ZimeEngine, raw_path: &Path) -> Vec<PreparedCase> {
+fn prepare_cases(
+    engine: &ZimeEngine,
+    dict_packs: Option<&DictPackIndex>,
+    raw_path: &Path,
+    coarse_k: usize,
+) -> Vec<PreparedCase> {
     let raw = fs::read_to_string(raw_path).expect("read raw jsonl");
     let mut rng = SplitMix64::new(20261216);
     let no_noise = NoiseConfig {
@@ -149,19 +200,105 @@ fn prepare_cases(engine: &ZimeEngine, raw_path: &Path) -> Vec<PreparedCase> {
             InputToken::from_text(&resolved_keys)
         };
 
-        let user_view = rec.user_dict.as_ref().map(|items| {
-            let mut profile = UserProfile::default();
-            for item in items {
-                let w = item.word.as_str();
-                let delta = item.count as f64;
-                profile.add_or_boost_zh_word(w, "", delta, now_ts);
-                profile.reinforce_unigram(w, delta, now_ts);
-                if !resolved_keys.is_empty() {
-                    profile.record_code_pref(&resolved_keys, w, delta, now_ts);
-                }
+        let user_view = if let Some(ref steps) = rec.history_steps {
+            let mut mgr = UserProfileManager::load(
+                None,
+                engine.config().user_model.half_life_hours,
+                engine.lexicon(),
+            );
+            let mut step_ts = now_ts.saturating_sub(steps.len() as u64 * 10 + 10);
+            for step in steps {
+                step_ts += 10;
+                let step_keys = if let Some(ref k) = step.keys {
+                    k.clone()
+                } else {
+                    let mode = step.mode.or(rec.mode).unwrap_or(InputMode::Quanpin);
+                    simulate_keystrokes(engine, &step.text, mode, &no_noise, &mut rng)
+                        .map(|s| s.clean_keys)
+                        .unwrap_or_default()
+                };
+                let step_tokens = InputToken::from_text(&step_keys);
+                let step_hint = ContextHint {
+                    left_context: step.left.clone(),
+                    ..ContextHint::default()
+                };
+                let uv = mgr.view_arc();
+                let res_step = DecodeResources {
+                    user: Some(&uv),
+                    context: None,
+                    dict_packs,
+                    emoji: None,
+                    neural: None,
+                    now_ts: step_ts,
+                };
+                let cands = engine.decode_tokens_with_context(&step_tokens, 64, &step_hint, &res_step);
+                let segs: Vec<SegmentDetail> = if let Some(matched) =
+                    cands.into_iter().find(|c| c.text == step.text)
+                {
+                    matched.segments
+                } else {
+                    let single_hist = DecoderHistory::default();
+                    let sc = engine.decode_single_chars_with_history(
+                        &step_tokens,
+                        &step_hint,
+                        &single_hist,
+                        256,
+                        &res_step,
+                    );
+                    if let Some(matched) = sc.into_iter().find(|c| c.text == step.text) {
+                        matched.segments
+                    } else {
+                        vec![SegmentDetail {
+                            raw: step_keys.clone(),
+                            raw_parts: vec![step_keys.clone()],
+                            text: step.text.clone(),
+                            display_text: None,
+                            channel: zime_runtime::zime_core::ChannelKind::Quanpin,
+                            syl_ids: engine
+                                .lexicon()
+                                .phrase_to_syllable_paths(&step.text, 1)
+                                .into_iter()
+                                .next()
+                                .unwrap_or_default(),
+                            lm_score: 0.0,
+                            char_lm_score: 0.0,
+                            user_score: 0.0,
+                            ctx_score: 0.0,
+                            pack_score: 0.0,
+                            typo_score: 0.0,
+                            is_typo: false,
+                            is_abbr: false,
+                            lex_score: 0.0,
+                            channel_score: 0.0,
+                            switch_score: 0.0,
+                        }]
+                    }
+                };
+                let left_opt = if step.left.is_empty() {
+                    None
+                } else {
+                    Some(step.left.as_str())
+                };
+                mgr.record_commit_segments_at_with_emoji(
+                    engine, &segs, left_opt, false, None, step_ts,
+                );
             }
-            UserLexiconView::build(profile, engine.lexicon())
-        });
+            Some((*mgr.view_arc()).clone())
+        } else {
+            rec.user_dict.as_ref().map(|items| {
+                let mut profile = UserProfile::default();
+                for item in items {
+                    let w = item.word.as_str();
+                    let delta = item.count as f64;
+                    profile.add_or_boost_zh_word(w, "", delta, now_ts);
+                    profile.reinforce_unigram(w, delta, now_ts);
+                    if !resolved_keys.is_empty() {
+                        profile.record_code_pref(&resolved_keys, w, delta, now_ts);
+                    }
+                }
+                UserLexiconView::build(profile, engine.lexicon())
+            })
+        };
 
         let hint = ContextHint {
             left_context: rec.left.clone(),
@@ -172,12 +309,12 @@ fn prepare_cases(engine: &ZimeEngine, raw_path: &Path) -> Vec<PreparedCase> {
         let res_3g = DecodeResources {
             user: user_view.as_ref(),
             context: None,
-            dict_packs: None,
+            dict_packs,
             emoji: None,
             neural: None,
             now_ts,
         };
-        let coarse_cands = engine.decode_tokens_with_context(&tokens, 12, &hint, &res_3g);
+        let coarse_cands = engine.decode_tokens_with_context(&tokens, coarse_k, &hint, &res_3g);
         let base_hit = coarse_cands
             .first()
             .map(|c| c.text == rec.target)
@@ -205,12 +342,43 @@ fn prepare_cases(engine: &ZimeEngine, raw_path: &Path) -> Vec<PreparedCase> {
     out
 }
 
+#[derive(Debug, Clone, Copy)]
+struct EvalOpts {
+    beam_width: usize,
+    max_beam_len: usize,
+    max_beam_cands: usize,
+    beam_penalty: f32,
+    max_coarse: usize,
+    w_coarse_short: f32,
+    w_coarse_long: f32,
+    with_packs: bool,
+    enable_fuzzy: bool,
+}
+
+impl Default for EvalOpts {
+    fn default() -> Self {
+        Self {
+            beam_width: 4,
+            max_beam_len: 14,
+            max_beam_cands: 4,
+            beam_penalty: 2.4,
+            max_coarse: 12,
+            w_coarse_short: 0.60,
+            w_coarse_long: 0.35,
+            with_packs: false,
+            enable_fuzzy: false,
+        }
+    }
+}
+
 fn eval_model(
     name: &str,
     model_path: &Path,
     engine: &ZimeEngine,
+    dict_packs: Option<&DictPackIndex>,
     tok: &ZimeTokenizer,
     cases: &[PreparedCase],
+    opts: EvalOpts,
 ) {
     let bytes = fs::read(model_path).expect("read .znlm");
     let nlm = ZimeNeuralLM::from_bytes(ByteBuffer::from_vec(bytes)).expect("parse .znlm");
@@ -269,7 +437,7 @@ fn eval_model(
         let mut pool: Vec<(Candidate, Option<f64>)> = Vec::with_capacity(16);
         let mut seen: HashSet<String> = HashSet::with_capacity(16);
         let is_short = c.tokens.len() < 4;
-        let max_coarse = if is_short { 8 } else { 12 };
+        let max_coarse = if is_short { opts.max_coarse.min(8) } else { opts.max_coarse };
         for cc in c.coarse_cands.iter().take(max_coarse) {
             if !cc.text.is_empty() && seen.insert(cc.text.clone()) {
                 pool.push((cc.clone(), Some(cc.score)));
@@ -277,13 +445,13 @@ fn eval_model(
         }
 
         // True Neural Lattice Beam Search (runs on full lattice — NOT limited to 3-gram Top-8!)
-        if c.tokens.len() >= 2 && c.tokens.len() <= 14 {
+        if opts.beam_width > 0 && c.tokens.len() >= 2 && c.tokens.len() <= opts.max_beam_len {
             let nctx = NeuralDecodeCtx {
                 model: &nlm,
                 tokenizer: tok,
                 base_state: &st,
                 base_h: &base_h,
-                beam_width: 4,
+                beam_width: opts.beam_width,
             };
             let hint = ContextHint {
                 left_context: c.left.clone(),
@@ -294,7 +462,7 @@ fn eval_model(
             let res_beam = DecodeResources {
                 user: c.user_view.as_ref(),
                 context: None,
-                dict_packs: None,
+                dict_packs,
                 emoji: None,
                 neural: Some(nctx),
                 now_ts,
@@ -302,7 +470,7 @@ fn eval_model(
             let beam_cands = engine.decode_neural_beam_only(&c.tokens, &hint, &res_beam);
             let mut added = 0usize;
             for bc in beam_cands {
-                if added >= 4 {
+                if added >= opts.max_beam_cands {
                     break;
                 }
                 if !bc.text.is_empty() && seen.insert(bc.text.clone()) {
@@ -331,7 +499,7 @@ fn eval_model(
             }
 
             let best_coarse = c.coarse_cands.first().map(|x| x.score).unwrap_or(0.0);
-            let w_coarse: f32 = if is_short { 0.60 } else { 0.35 };
+            let w_coarse: f32 = if is_short { opts.w_coarse_short } else { opts.w_coarse_long };
             let mut best_idx = 0usize;
             let mut best_score = f64::NEG_INFINITY;
             for (i, ((_, coarse_opt), &lp)) in pool.iter().zip(nlm_lps.iter()).enumerate() {
@@ -340,7 +508,7 @@ fn eval_model(
                         let delta = (cs - best_coarse).clamp(-20.0, 0.0) as f32;
                         (lp + w_coarse * delta) as f64
                     }
-                    None => (lp - 2.4) as f64,
+                    None => (lp - opts.beam_penalty) as f64,
                 };
                 if fused > best_score {
                     best_score = fused;
@@ -403,21 +571,71 @@ fn eval_model(
 }
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut opts = EvalOpts::default();
+    let mut input_override: Option<PathBuf> = None;
+    let mut config_override: Option<PathBuf> = None;
+    let mut pos_args: Vec<String> = Vec::new();
+    for a in env::args().skip(1) {
+        if let Some(v) = a.strip_prefix("--beam-width=") {
+            opts.beam_width = v.parse().expect("invalid --beam-width");
+        } else if let Some(v) = a.strip_prefix("--max-beam-len=") {
+            opts.max_beam_len = v.parse().expect("invalid --max-beam-len");
+        } else if let Some(v) = a.strip_prefix("--max-beam-cands=") {
+            opts.max_beam_cands = v.parse().expect("invalid --max-beam-cands");
+        } else if let Some(v) = a.strip_prefix("--beam-penalty=") {
+            opts.beam_penalty = v.parse().expect("invalid --beam-penalty");
+        } else if let Some(v) = a.strip_prefix("--max-coarse=") {
+            opts.max_coarse = v.parse().expect("invalid --max-coarse");
+        } else if let Some(v) = a.strip_prefix("--w-coarse-short=") {
+            opts.w_coarse_short = v.parse().expect("invalid --w-coarse-short");
+        } else if let Some(v) = a.strip_prefix("--w-coarse-long=") {
+            opts.w_coarse_long = v.parse().expect("invalid --w-coarse-long");
+        } else if let Some(v) = a.strip_prefix("--input=") {
+            input_override = Some(PathBuf::from(v));
+        } else if let Some(v) = a.strip_prefix("--config=") {
+            config_override = Some(PathBuf::from(v));
+        } else if a == "--with-packs" {
+            opts.with_packs = true;
+        } else if a == "--fuzzy" {
+            opts.enable_fuzzy = true;
+        } else {
+            pos_args.push(a);
+        }
+    }
     let packs_root = PathBuf::from(
-        args.get(0)
+        pos_args
+            .first()
             .map(String::as_str)
             .unwrap_or(r"C:\aigc\zime\zime-packs"),
     );
-    let raw_path = packs_root.join("eval").join("phase3_golden_raw.jsonl");
+    let raw_path = input_override.unwrap_or_else(|| packs_root.join("eval").join("phase3_golden_raw.jsonl"));
     let vocab_path = packs_root.join("vocab").join("zime_vocab_16k.json");
 
-    let engine = build_engine(&packs_root);
+    let (engine, dict_packs_mgr, has_packs) = build_engine(
+        &packs_root,
+        config_override.as_deref(),
+        opts.with_packs,
+        opts.enable_fuzzy,
+    );
+    let active_packs = if has_packs {
+        Some(dict_packs_mgr.index())
+    } else {
+        None
+    };
     let tok = ZimeTokenizer::from_json_str(&fs::read_to_string(&vocab_path).unwrap()).unwrap();
-    let cases = prepare_cases(&engine, &raw_path);
+    let cases = prepare_cases(&engine, active_packs, &raw_path, opts.max_coarse.max(12));
     println!(
-        "Prepared {} end-to-end cases (with UserProfile + Spatial Touch + Neural Lattice Beam Search)",
-        cases.len()
+        "Prepared {} end-to-end cases (packs={}, fuzzy={}, bw={}, max_len={}, pen={:.2}, max_bc={}, max_c={}, wc={:.2}/{:.2})",
+        cases.len(),
+        opts.with_packs,
+        opts.enable_fuzzy,
+        opts.beam_width,
+        opts.max_beam_len,
+        opts.beam_penalty,
+        opts.max_beam_cands,
+        opts.max_coarse,
+        opts.w_coarse_short,
+        opts.w_coarse_long,
     );
 
     let default_models: Vec<(String, PathBuf)> = vec![
@@ -432,8 +650,8 @@ fn main() {
         ("28M v4.1 Hybrid INT8".into(), PathBuf::from(r"C:\aigc\zime\models\zime_nlm_28m_v4_1_int8.znlm")),
         ("28M v4.1 Hybrid Q4".into(), PathBuf::from(r"C:\aigc\zime\models\zime_nlm_28m_v4_1_q4.znlm")),
     ];
-    let models: Vec<(String, PathBuf)> = if args.len() > 1 {
-        args[1..]
+    let models: Vec<(String, PathBuf)> = if pos_args.len() > 1 {
+        pos_args[1..]
             .iter()
             .map(|p| {
                 let pb = PathBuf::from(p);
@@ -449,6 +667,6 @@ fn main() {
         default_models
     };
     for (name, path) in &models {
-        eval_model(name, path, &engine, &tok, &cases);
+        eval_model(name, path, &engine, active_packs, &tok, &cases, opts);
     }
 }

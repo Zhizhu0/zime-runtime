@@ -61,6 +61,7 @@ let LAST_SERVER_INPUT = {
   period_after_digit_english: true,
   script_mode: 'simplified',
   inline_setting_candidates: true,
+  show_corrected_preedit: true,
 };
 
 const TAB_TITLES = {
@@ -293,6 +294,7 @@ function recordServerInputState(cfg) {
     period_after_digit_english: cfg.input.period_after_digit_english !== false,
     script_mode: cfg.input.script_mode || 'simplified',
     inline_setting_candidates: cfg.input.inline_setting_candidates !== false,
+    show_corrected_preedit: cfg.input.show_corrected_preedit !== false,
   };
 }
 
@@ -406,7 +408,7 @@ function applyServerInputState(data) {
       changed = true;
     }
   }
-  for (const field of ['numpad_decimal_always_english', 'period_after_digit_english', 'inline_setting_candidates']) {
+  for (const field of ['numpad_decimal_always_english', 'period_after_digit_english', 'inline_setting_candidates', 'show_corrected_preedit']) {
     if (typeof data[field] === 'boolean' && data[field] !== LAST_SERVER_INPUT[field]) {
       LAST_SERVER_INPUT[field] = data[field];
       CFG.input[field] = data[field];
@@ -943,6 +945,7 @@ function ensureInputCfg() {
       period_after_digit_english: true,
       script_mode: 'simplified',
       inline_setting_candidates: true,
+      show_corrected_preedit: true,
       shortcuts: { toggle_input_mode: 'shift', toggle_punctuation_mode: '', toggle_script_mode: '' },
     };
   }
@@ -988,6 +991,8 @@ function renderInputHabits() {
   if (chkDigitDot) chkDigitDot.checked = inp.period_after_digit_english !== false;
   const chk = document.getElementById('chkInlineSettingCands');
   if (chk) chk.checked = inp.inline_setting_candidates !== false;
+  const chkCorr = document.getElementById('chkShowCorrectedPreedit');
+  if (chkCorr) chkCorr.checked = inp.show_corrected_preedit !== false;
 
   const sc = inp.shortcuts || {};
   const setSc = (inId, prevId, val) => {

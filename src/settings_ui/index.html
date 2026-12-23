@@ -251,7 +251,7 @@
       </div>
 
       <!-- Visual Switch Cards -->
-      <div class="grid-3">
+      <div class="grid-2">
         <div class="card feature-toggle-card">
           <div class="ft-top">
             <div class="ft-icon blue">1.</div>
@@ -305,6 +305,25 @@
           <div class="mini-cand-preview">
             <span class="mc-item active">1. 英</span>
             <span class="mc-item cmd">2. ⚙ 英文符号</span>
+          </div>
+        </div>
+
+        <div class="card feature-toggle-card">
+          <div class="ft-top">
+            <div class="ft-icon blue">拼</div>
+            <div class="ft-meta">
+              <div class="card-title">显示纠错后的拼音</div>
+              <div class="card-sub">仅真实误触/纠错时改写预编辑，不影响首字母补全</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="chkShowCorrectedPreedit" onchange="setInputModeInstant('show_corrected_preedit', this.checked)" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="mini-preview-bar">
+            <span class="mp-key">fujain</span>
+            <span class="mp-arrow">→</span>
+            <span class="mp-out">fu'jian</span>
           </div>
         </div>
       </div>

@@ -3985,3 +3985,122 @@ fn test_context_aware_and_user_composed_symbol_emoji_phrases() {
         next_niupi.iter().map(|c| (&c.text, c.score)).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn test_cross_seg_mispronunciation_lmji_lpju_and_annotation() {
+    let engine = load_engine();
+
+    let lmji = engine.decode("lmji", 10);
+    assert!(!lmji.is_empty());
+    assert_eq!(
+        lmji[0].text,
+        "联机",
+        "`lmji` should rank `联机` #1 instead of cross-reading `联系`, got {:?}",
+        lmji.iter()
+            .map(|c| (&c.text, &c.display_text, c.score))
+            .collect::<Vec<_>>()
+    );
+    if let Some(lx) = lmji.iter().find(|c| c.text == "联系") {
+        assert_eq!(
+            lx.display_text.as_deref(),
+            Some("联系（xi）"),
+            "`联系` formed from `lmji` must annotate `（xi）`, got {:?}",
+            lx
+        );
+    }
+
+    let lpju = engine.decode("lpju", 10);
+    assert!(!lpju.is_empty());
+    assert_eq!(
+        lpju[0].text,
+        "列举",
+        "`lpju` should rank `列举` #1 instead of cross-reading `列车`, got {:?}",
+        lpju.iter()
+            .map(|c| (&c.text, &c.display_text, c.score))
+            .collect::<Vec<_>>()
+    );
+    if let Some(lc) = lpju.iter().find(|c| c.text == "列车") {
+        assert_eq!(
+            lc.display_text.as_deref(),
+            Some("列车（che）"),
+            "`列车` formed from `lpju` must annotate `（che）`, got {:?}",
+            lc
+        );
+    }
+
+    // Verify `zime_core::EngineConfig` direct annotation even when `联`+`系` is forced
+    let mut cfg = engine.config().clone();
+    cfg.channels.shuangpin.enabled = false;
+    cfg.channels.quanpin.enabled = true;
+    let qp_only = ZimeEngine::from_config_in_root(cfg, &core_root()).unwrap();
+    let lianji = qp_only.decode("lianji", 10);
+    assert_eq!(
+        lianji[0].text,
+        "联机",
+        "Quanpin `lianji` should also rank `联机` #1, got {:?}",
+        lianji.iter()
+            .map(|c| (&c.text, &c.display_text, c.score))
+            .collect::<Vec<_>>()
+    );
+    if let Some(lx) = lianji.iter().find(|c| c.text == "联系") {
+        assert_eq!(lx.display_text.as_deref(), Some("联系（xi）"));
+    }
+    let lieju = qp_only.decode("lieju", 10);
+    assert_eq!(
+        lieju[0].text,
+        "列举",
+        "Quanpin `lieju` should also rank `列举` #1, got {:?}",
+        lieju.iter()
+            .map(|c| (&c.text, &c.display_text, c.score))
+            .collect::<Vec<_>>()
+    );
+    if let Some(lc) = lieju.iter().find(|c| c.text == "列车") {
+        assert_eq!(lc.display_text.as_deref(), Some("列车（che）"));
+    }
+}
+
+#[test]
+fn test_quanpin_single_initial_not_rewritten_as_correction() {
+    let mut engine = load_engine();
+    engine.set_channel_enabled(ChannelKind::Shuangpin, false);
+    engine.set_channel_enabled(ChannelKind::Quanpin, true);
+    let mut sess = CompositionSession::new(7);
+    sess.start_mixed("w", &engine).unwrap();
+
+    let preedit_with_corr = sess.0.formatted_preedit_for_candidate_with_correction(
+        0,
+        '\'',
+        None,
+        Some(engine.layout()),
+        None,
+        false,
+        true,
+    );
+    assert_eq!(
+        preedit_with_corr, "w",
+        "Single initial `w` in Quanpin is completion, NOT typo correction, must stay `w`"
+    );
+
+    // Real typo `fujain`: rewritten when `show_corrected_preedit = true`, preserved raw when `false`
+    sess.start_mixed("fujain", &engine).unwrap();
+    let corr_on = sess.0.formatted_preedit_for_candidate_with_correction(
+        0,
+        '\'',
+        None,
+        Some(engine.layout()),
+        None,
+        false,
+        true,
+    );
+    let corr_off = sess.0.formatted_preedit_for_candidate_with_correction(
+        0,
+        '\'',
+        None,
+        Some(engine.layout()),
+        None,
+        false,
+        false,
+    );
+    assert_eq!(corr_on, "fu'jian");
+    assert_eq!(corr_off, "fu'jain");
+}

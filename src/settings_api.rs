@@ -370,6 +370,12 @@ fn handle_http(
                     {
                         mgr.set_inline_setting_candidates(v);
                     }
+                    if let Some(v) = parsed
+                        .get("show_corrected_preedit")
+                        .and_then(|x| x.as_bool())
+                    {
+                        mgr.set_show_corrected_preedit(v);
+                    }
                     Ok(())
                 });
             match res {
@@ -1362,6 +1368,7 @@ fn input_state_snapshot(engine: &SharedRuntime) -> serde_json::Value {
             "period_after_digit_english": inp.period_after_digit_english,
             "script_mode": inp.script_mode,
             "inline_setting_candidates": inp.inline_setting_candidates,
+            "show_corrected_preedit": inp.show_corrected_preedit,
             "passthrough": mgr.is_passthrough(),
             "mode_badge": mgr.active_mode_badge(),
             "loading": mgr.is_loading(),
@@ -1459,6 +1466,7 @@ fn handle_sse_stream(mut stream: TcpStream, engine: SharedRuntime) {
                                 "period_after_digit_english": inp.period_after_digit_english,
                                 "script_mode": inp.script_mode,
                                 "inline_setting_candidates": inp.inline_setting_candidates,
+                                "show_corrected_preedit": inp.show_corrected_preedit,
                                 "passthrough": mgr.is_passthrough(),
                                 "mode_badge": mgr.active_mode_badge(),
                             }
@@ -1482,6 +1490,7 @@ fn handle_sse_stream(mut stream: TcpStream, engine: SharedRuntime) {
                                 "period_after_digit_english": inp.period_after_digit_english,
                                 "script_mode": inp.script_mode,
                                 "inline_setting_candidates": inp.inline_setting_candidates,
+                                "show_corrected_preedit": inp.show_corrected_preedit,
                                 "passthrough": mgr.is_passthrough(),
                                 "mode_badge": mgr.active_mode_badge(),
                             }

@@ -92,6 +92,11 @@ pub struct InputSettings {
     /// preedit instead of raw Shuangpin key letters (`ni'hc`). Default: `false`.
     #[serde(default)]
     pub shuangpin_show_full_pinyin: bool,
+    /// When enabled, display typo/spatial-corrected pinyin or English in the preedit instead of
+    /// raw pressed keys. Prefix completions (e.g. `w` -> `wo`) and non-typo fuzzy pinyin are never
+    /// rewritten as corrections. Default: `true`.
+    #[serde(default = "default_true")]
+    pub show_corrected_preedit: bool,
     /// Configurable shortcuts for mode switching.
     #[serde(default)]
     pub shortcuts: ShortcutSettings,
@@ -106,6 +111,7 @@ impl Default for InputSettings {
             script_mode: ScriptMode::Simplified,
             inline_setting_candidates: true,
             shuangpin_show_full_pinyin: false,
+            show_corrected_preedit: true,
             shortcuts: ShortcutSettings::default(),
         }
     }
