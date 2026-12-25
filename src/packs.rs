@@ -124,27 +124,27 @@ const KNOWN_PACK_META: &[PackMeta] = &[
     },
     PackMeta {
         id: "zime_nlm_14m_int8",
-        title: "端侧 14M v4.1 INT8 神经语言模型（极速高精度）",
+        title: "端侧 14M INT8 神经语言模型（极速高精度）",
         description: "约 13.0 MB 纯 Rust Hybrid DeltaNet+Attention 模型（INT8 量化），极速低延迟生成 Tab ✦ 语境智能建议。",
-        samples: &["14M v4.1", "INT8", "13.0 MB"],
+        samples: &["14M", "INT8", "13.0 MB"],
     },
     PackMeta {
         id: "zime_nlm_14m_q4",
-        title: "端侧 14M v4.1 Q4_0 神经语言模型（超轻量）",
-        description: "约 8.3 MB 14M Q4_0 分组 4-bit 量化模型，体积最小、搭配 AVX2+FMA+F16C 极速推理。",
-        samples: &["14M v4.1", "Q4_0", "8.3 MB"],
+        title: "端侧 14M Q4_0 神经语言模型（超轻量）",
+        description: "约 8.3 MB 14M Q4_0 分组 4-bit 量化模型，体积最小、适合低内存与移动端。",
+        samples: &["14M", "Q4_0", "8.3 MB"],
     },
     PackMeta {
         id: "zime_nlm_28m_q4",
-        title: "端侧 28M v4.1 Q4_0 神经语言模型（强推 · 常驻L3）",
-        description: "约 16.3 MB 28M Q4_0 分组 4-bit 量化模型，完美常驻 24MB L3 缓存，兼具 28M 强消歧与极速响应。",
-        samples: &["28M v4.1", "Q4_0 推荐", "16.3 MB"],
+        title: "端侧 28M Q4_0 神经语言模型（常驻L3）",
+        description: "约 16.3 MB 28M Q4_0 分组 4-bit 量化模型，常驻 24MB L3 缓存，兼具 28M 强消歧与轻量化体积。",
+        samples: &["28M", "Q4_0", "16.3 MB"],
     },
     PackMeta {
         id: "zime_nlm_28m_int8",
-        title: "端侧 28M v4.1 INT8 神经语言模型（全精度增强）",
-        description: "约 27.1 MB 28M INT8 全精度神经词图模型，上下文消歧能力最强，适合大 L3 缓存桌面端。",
-        samples: &["28M v4.1", "INT8", "27.1 MB"],
+        title: "端侧 28M INT8 神经语言模型（全精度增强）",
+        description: "约 27.1 MB 28M INT8 全精度神经词图模型，上下文消歧能力最强，适合桌面端。",
+        samples: &["28M", "INT8", "27.1 MB"],
     },
     PackMeta {
         id: "corpus",
@@ -2995,16 +2995,31 @@ fn enrich_resource_entry(item: &mut serde_json::Value, packs_root: &Path, is_dic
         (None, Vec::new())
     };
 
-    if !obj.contains_key("title") {
+    let has_manifest_title = obj
+        .get("title")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_manifest_title {
         let title = known.map(|m| m.title).unwrap_or(id.as_str());
         obj.insert("title".to_string(), serde_json::json!(title));
     }
+    let has_manifest_desc = obj
+        .get("description")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    // Always respect remote manifest.json descriptions when present (so new model versions like
+    // v4.3 / v4.4 update UI labels automatically from GitHub without rebuilding the client).
+    // Only fall back to KNOWN_PACK_META when manifest omits description or (for legacy release
+    // entries that had English-only notes) has no CJK characters.
+    let desc_has_cjk = obj
+        .get("description")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
     if let Some(m) = known {
-        // Prefer curated Chinese description for known packs & release assets
-        if is_release || !obj.contains_key("description") {
+        if !has_manifest_desc || (is_release && !desc_has_cjk) {
             obj.insert("description".to_string(), serde_json::json!(m.description));
         }
-    } else if !obj.contains_key("description") {
+    } else if !has_manifest_desc {
         let desc = local_desc
             .unwrap_or_else(|| format!("来自 GitHub zime-packs ({})", rel_path));
         obj.insert("description".to_string(), serde_json::json!(desc));
@@ -3216,6 +3231,23 @@ pub fn predownload_pack_and_extends(
     }
     let _ = ensure_pack_file_local(packs_root, path, false)?;
     Ok(())
+}
+
+/// Fetch the `skins` array from remote `zime-packs/manifest.json` (GitHub raw).
+pub fn fetch_cloud_skins_manifest() -> Result<Vec<serde_json::Value>, String> {
+    let tmp = std::env::temp_dir().join("zime_cloud_manifest_skins.json");
+    let url = format!("{}/manifest.json", DEFAULT_RAW_BASE_URL);
+    download_url_to_file(&url, &tmp)?;
+    let text = fs::read_to_string(&tmp).map_err(|e| format!("读取云端 manifest 失败: {}", e))?;
+    let _ = fs::remove_file(&tmp);
+    let val: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("解析云端 manifest 失败: {}", e))?;
+    let arr = val
+        .get("skins")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    Ok(arr)
 }
 
 #[cfg(test)]

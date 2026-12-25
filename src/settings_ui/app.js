@@ -69,6 +69,7 @@ const TAB_TITLES = {
   habits: '输入习惯',
   keyboard: '双拼与键位',
   smart: '智能与记忆',
+  skins: '外观与皮肤',
   resources: '资源中心',
   downloads: '下载管理',
   engine: '混输与解码',
@@ -211,6 +212,7 @@ function switchTab(tab) {
 
   if (tab === 'system') refreshRawJson();
   if (tab === 'smart') { loadUserWords(); refreshPhase3Ai(); }
+  if (tab === 'skins') { loadSkinsTab(); }
   if (tab === 'context') refreshLogs();
   if (tab === 'downloads') {
     fetchDownloadSnapshot();
@@ -222,10 +224,11 @@ function switchTab(tab) {
 function setResourceSubTab(sub) {
   ACTIVE_RES_SUB = sub;
   document.querySelectorAll('#packsSubTabs .seg-tab').forEach(b => b.classList.toggle('active', b.dataset.sub === sub));
-  for (const k of ['core', 'models', 'schemes', 'domains', 'games', 'mounted']) {
+  for (const k of ['core', 'models', 'schemes', 'domains', 'games', 'skins', 'mounted']) {
     const el = document.getElementById('packsPanel-' + k);
     if (el) el.style.display = (k === sub) ? 'flex' : 'none';
   }
+  if (sub === 'skins') loadCloudSkins();
 }
 
 function setKeyboardSubTab(sub) {
@@ -1444,7 +1447,16 @@ function phase3MetaForVariant(v) {
     '28m_int8': { id: 'zime_nlm_28m_int8', rel: 'models/zime_nlm_28m_int8.znlm', sizeHint: '27.1 MB', label: '28M INT8' },
     '28m_q4':   { id: 'zime_nlm_28m_q4',   rel: 'models/zime_nlm_28m_q4.znlm',   sizeHint: '16.3 MB', label: '28M Q4_0' },
   };
-  return table[norm] || table['14m_int8'];
+  const base = table[norm] || table['14m_int8'];
+  const arr = (typeof CATALOG !== 'undefined' && CATALOG && CATALOG.release_assets) || [];
+  const cat = arr.find(it => it && (it.id === base.id || normPath(it.path) === base.rel));
+  if (cat) {
+    const dynSize = cat.size_bytes ? `${(cat.size_bytes / (1024 * 1024)).toFixed(1)} MB` : base.sizeHint;
+    const verMatch = String(`${cat.title || ''} ${cat.description || ''}`).match(/\bv\d+(?:\.\d+)+\b/i);
+    const verSuffix = verMatch ? ` ${verMatch[0]}` : '';
+    return { ...base, sizeHint: dynSize, label: `${base.label}${verSuffix}`, title: cat.title || base.label, description: cat.description || '' };
+  }
+  return base;
 }
 
 function getSelectedPhase3Variant() {
@@ -3598,3 +3610,177 @@ function runSandbox() {
 }
 
 init();
+
+// ============================================================================
+// Skin System & Cloud Skin Center (uses app.js escHtml / toast helpers)
+// ============================================================================
+function goToResourceSkins() {
+  switchTab('resources');
+  setResourceSubTab('skins');
+}
+
+async function loadSkinsTab() {
+  const grid = document.getElementById('installedSkinsGrid');
+  try {
+    const resp = await fetch('/api/skin/list');
+    const data = await resp.json();
+    if (!data.ok) {
+      if (grid) grid.innerHTML = `<div class="card-sub">读取失败: ${escHtml(data.error || '未知错误')}</div>`;
+      return;
+    }
+    const st = data.settings || {};
+    const modeEl = document.getElementById('skinThemeMode');
+    const sbEl = document.getElementById('skinStatusBarToggle');
+    const fpsEl = document.getElementById('skinMaxFps');
+    if (modeEl) modeEl.value = st.theme_mode || 'system';
+    if (sbEl) sbEl.checked = !!st.status_bar_enabled;
+    if (fpsEl) fpsEl.value = String(st.max_animation_fps || 30);
+
+    if (!grid) return;
+    grid.innerHTML = '';
+    const skins = data.skins || [];
+    if (!skins.length) {
+      grid.innerHTML = '<div class="card-sub">暂无本地皮肤</div>';
+      return;
+    }
+    const activeId = st.active_skin_id || 'zime-default-glass';
+    for (const s of skins) {
+      const isAct = s.id === activeId;
+      const card = document.createElement('div');
+      card.style.cssText = `border:1.5px solid ${isAct ? 'var(--accent)' : 'var(--border)'};border-radius:14px;padding:14px;background:var(--surface-subtle);display:flex;flex-direction:column;gap:9px;transition:border-color .15s`;
+      const badges = [
+        s.builtin ? '内置' : '已安装',
+        s.has_dark_variant ? '双色' : '',
+        s.has_animation ? '动效' : '',
+      ].filter(Boolean).map(b => `<span style="font-size:10px;padding:2px 7px;border-radius:999px;background:var(--accent-soft);color:var(--accent);font-weight:600">${b}</span>`).join(' ');
+      card.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+          <div style="font-weight:700;font-size:13.5px">${escHtml(s.name || s.id)}</div>
+          <div style="display:flex;gap:4px;flex-wrap:wrap">${badges}</div>
+        </div>
+        <div class="card-sub" style="font-size:11.5px;line-height:1.45;min-height:32px">${escHtml(s.description || s.id)}</div>
+        <div style="display:flex;gap:6px;margin-top:auto">
+          <button class="btn btn-sm ${isAct ? 'btn-primary' : ''}" onclick="activateSkin('${escAttr(s.id)}')">${isAct ? '使用中' : '启用'}</button>
+          <button class="btn btn-sm" onclick="openSkinEditorWindow('${escAttr(s.id)}')">编辑</button>
+          ${s.builtin ? '' : `<button class="btn btn-sm btn-danger" onclick="deleteSkin('${escAttr(s.id)}')">删除</button>`}
+        </div>
+      `;
+      grid.appendChild(card);
+    }
+  } catch (e) {
+    if (grid) grid.innerHTML = `<div class="card-sub">加载皮肤失败: ${escHtml(String(e))}</div>`;
+  }
+}
+
+async function saveSkinQuickSettings() {
+  const mode = document.getElementById('skinThemeMode')?.value || 'system';
+  const sb = !!document.getElementById('skinStatusBarToggle')?.checked;
+  const fps = Number(document.getElementById('skinMaxFps')?.value || 30);
+  await fetch('/api/skin/settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ theme_mode: mode, status_bar_enabled: sb, max_animation_fps: fps }),
+  });
+  toast('皮肤设置已更新');
+}
+
+async function activateSkin(id) {
+  await fetch('/api/skin/settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ active_skin_id: id }),
+  });
+  toast('已切换皮肤');
+  loadSkinsTab();
+  if (ACTIVE_TAB === 'resources' && ACTIVE_RES_SUB === 'skins') loadCloudSkins();
+}
+
+async function deleteSkin(id) {
+  if (!confirm(`确定删除皮肤 ${id} 吗？`)) return;
+  await fetch('/api/skin/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id }),
+  });
+  toast('已删除皮肤');
+  loadSkinsTab();
+  if (ACTIVE_TAB === 'resources' && ACTIVE_RES_SUB === 'skins') loadCloudSkins();
+}
+
+async function importLocalZskin() {
+  const resp = await fetch('/api/skin/import_zskin', { method: 'POST' });
+  const data = await resp.json();
+  if (data.ok && !data.cancelled) {
+    toast(`已导入皮肤: ${data.id}`);
+    loadSkinsTab();
+    if (ACTIVE_TAB === 'resources' && ACTIVE_RES_SUB === 'skins') loadCloudSkins();
+  } else if (!data.ok) {
+    toast(data.error || '导入失败', true);
+  }
+}
+
+function openSkinEditorWindow() {
+  fetch('/api/skin/open_editor', { method: 'POST' });
+}
+
+async function loadCloudSkins() {
+  const grid = document.getElementById('cloudSkinsGrid');
+  if (!grid) return;
+  grid.innerHTML = '<div class="card-sub">正在从 GitHub 拉取皮肤清单...</div>';
+  try {
+    const [localRes, cloudRes] = await Promise.all([
+      fetch('/api/skin/list').then(r => r.json()).catch(() => ({ skins: [], settings: {} })),
+      fetch('/api/skin/cloud_catalog').then(r => r.json()),
+    ]);
+    const installedIds = new Set((localRes.skins || []).map(x => x.id));
+    const activeId = localRes.settings?.active_skin_id || 'zime-default-glass';
+    const list = cloudRes.skins || [];
+    if (!list.length) {
+      grid.innerHTML = `<div class="card-sub">${cloudRes.error ? '获取失败: ' + escHtml(cloudRes.error) : '云端暂无可下载皮肤'}</div>`;
+      return;
+    }
+    grid.innerHTML = '';
+    for (const s of list) {
+      const installed = installedIds.has(s.id);
+      const isAct = s.id === activeId;
+      const tags = (s.tags || []).slice(0, 3).map(t => `<span style="font-size:10px;padding:2px 6px;border-radius:999px;background:var(--accent-soft);color:var(--accent)">${escHtml(t)}</span>`).join(' ');
+      const card = document.createElement('div');
+      card.style.cssText = `border:1.5px solid ${isAct ? 'var(--accent)' : 'var(--border)'};border-radius:14px;padding:14px;background:var(--surface-subtle);display:flex;flex-direction:column;gap:9px`;
+      card.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+          <div style="font-weight:700;font-size:13.5px">${escHtml(s.name || s.id)}</div>
+          <span class="card-sub" style="font-size:10.5px">v${escHtml(s.version || '1.0.0')}</span>
+        </div>
+        <div style="display:flex;gap:4px;flex-wrap:wrap">${tags}</div>
+        <div class="card-sub" style="font-size:11.5px;line-height:1.45;min-height:32px">${escHtml(s.description || '')}</div>
+        <div style="display:flex;gap:6px;margin-top:auto">
+          ${installed
+            ? `<button class="btn btn-sm ${isAct ? 'btn-primary' : ''}" onclick="activateSkin('${escAttr(s.id)}')">${isAct ? '使用中' : '立即启用'}</button>
+               <button class="btn btn-sm" onclick="downloadCloudSkin('${escAttr(s.id)}', '${escAttr(s.path || '')}')">重新下载</button>`
+            : `<button class="btn btn-sm btn-primary" onclick="downloadCloudSkin('${escAttr(s.id)}', '${escAttr(s.path || '')}')">下载安装</button>`
+          }
+        </div>
+      `;
+      grid.appendChild(card);
+    }
+  } catch (e) {
+    grid.innerHTML = `<div class="card-sub">拉取失败: ${escHtml(String(e))}</div>`;
+  }
+}
+
+async function downloadCloudSkin(id, path) {
+  toast(`正在下载皮肤 ${id}...`);
+  const resp = await fetch('/api/skin/download_cloud', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id, path }),
+  });
+  const data = await resp.json();
+  if (data.ok) {
+    toast(`皮肤 ${data.id} 安装完成！`);
+    loadCloudSkins();
+    loadSkinsTab();
+  } else {
+    toast(data.error || '下载失败', true);
+  }
+}

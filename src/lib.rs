@@ -1,6 +1,7 @@
 pub mod config;
 pub mod context_manager;
 pub mod events;
+pub mod feedback;
 pub mod icon;
 pub mod loader;
 pub mod logger;
@@ -11,6 +12,8 @@ pub mod runtime;
 pub mod settings_api;
 pub mod settings_html;
 pub mod shortcuts;
+pub mod skin;
+pub mod skin_api;
 pub mod typing_stats;
 pub mod user_store;
 
@@ -29,6 +32,10 @@ pub use settings_api::{
     start_settings_http_server, NoopSettingsHooks, PlatformSettingsHooks, PREFERRED_SETTINGS_PORT,
 };
 pub use shortcuts::{KeyCode, ModifierKey, Modifiers, ShortcutAction, ShortcutSpec};
+pub use skin::{
+    SkinAssetInfo, SkinContext, SkinManager, SkinNode, SkinPackage, SkinSettings, SkinSummary,
+    SkinTokens, SkinValidationReport, SurfaceDef, WidgetPackage, DEFAULT_SKIN_ID,
+};
 pub use typing_stats::{DeviceTypingStats, TypingStatsFile, TypingStatsSnapshot, TypingStatsStore};
 pub use user_store::{UserProfileManager, UserProfileMode};
 pub use zime_core;

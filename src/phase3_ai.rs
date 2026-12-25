@@ -1235,6 +1235,8 @@ pub struct HardExampleRecord<'a> {
     pub ai_shown: bool,
     /// Fused score margin `best_fused - coarse_top1_fused` when available.
     pub ai_margin: Option<f64>,
+    /// Original aborted raw keys when `commit_source` is a retype/stitched/typo-retype record.
+    pub aborted_keys: Option<&'a str>,
 }
 
 pub fn append_hard_example_jsonl(app_root: &Path, entry: &HardExampleRecord<'_>) {
@@ -1247,7 +1249,7 @@ pub fn append_hard_example_jsonl(app_root: &Path, entry: &HardExampleRecord<'_>)
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let rec = serde_json::json!({
+    let mut rec = serde_json::json!({
         "ts": ts,
         "page": anonymize_text(entry.page),
         "left": anonymize_text(entry.left),
@@ -1264,6 +1266,9 @@ pub fn append_hard_example_jsonl(app_root: &Path, entry: &HardExampleRecord<'_>)
         "ai_shown": entry.ai_shown,
         "ai_margin": entry.ai_margin,
     });
+    if let Some(aborted) = entry.aborted_keys {
+        rec["aborted_keys"] = serde_json::Value::String(aborted.to_string());
+    }
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{}", rec);
     }

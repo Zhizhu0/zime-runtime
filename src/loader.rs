@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 use zime_core::{
     stable_hash_bytes, DictPackManager, EmojiMapper, EngineConfig, Lexicon, MmapLexicon, TrigramLM,
-    ZimeEngine, LEX_MAGIC_V1,
+    ZimeEngine, LEX_MAGIC_V2,
 };
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -318,8 +318,8 @@ fn read_dict_contents(paths: &[PathBuf]) -> Result<Vec<(String, bool)>, String> 
 
 fn compute_dict_fingerprint(zh_paths: &[PathBuf], jianpin_min_freq: u64) -> Result<u64, String> {
     let mut buf = Vec::with_capacity(256);
-    buf.extend_from_slice(LEX_MAGIC_V1);
-    buf.extend_from_slice(b"NPv2");
+    buf.extend_from_slice(LEX_MAGIC_V2);
+    buf.extend_from_slice(b"NPv3");
     buf.extend_from_slice(&jianpin_min_freq.to_le_bytes());
     buf.extend_from_slice(&(zh_paths.len() as u64).to_le_bytes());
     for path in zh_paths {

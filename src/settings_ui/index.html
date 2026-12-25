@@ -56,6 +56,12 @@
         </span>
         <span class="nav-label">智能与记忆</span>
       </button>
+      <button class="nav-btn" data-tab="skins">
+        <span class="nav-ico">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M10 3a7 7 0 1 0 0 14h1.5a1.5 1.5 0 0 0 0-3H10a1.5 1.5 0 0 1 0-3h3.5A3.5 3.5 0 0 0 17 7.5C17 5 13.9 3 10 3Z" stroke-linejoin="round"/><circle cx="7" cy="9" r="0.8" fill="currentColor"/><circle cx="10" cy="6.5" r="0.8" fill="currentColor"/><circle cx="13" cy="7.8" r="0.8" fill="currentColor"/></svg>
+        </span>
+        <span class="nav-label">外观与皮肤</span>
+      </button>
     </div>
 
     <div class="nav-group">
@@ -713,6 +719,7 @@
           <button class="seg-tab" data-sub="schemes" onclick="setResourceSubTab('schemes')">双拼 / 映射 / 布局</button>
           <button class="seg-tab" data-sub="domains" onclick="setResourceSubTab('domains')">领域词典</button>
           <button class="seg-tab" data-sub="games" onclick="setResourceSubTab('games')">游戏黑话</button>
+          <button class="seg-tab" data-sub="skins" onclick="setResourceSubTab('skins')">皮肤</button>
           <button class="seg-tab" data-sub="mounted" onclick="setResourceSubTab('mounted')">已挂载与本地</button>
         </div>
       </div>
@@ -779,6 +786,25 @@
             <input type="text" id="gameSearchInput" class="search-input" placeholder="搜索游戏名、品类..." oninput="renderDictPacks()" />
           </div>
           <div id="catalogGamesList" class="res-list"></div>
+        </div>
+      </div>
+
+      <!-- Sub: Skins -->
+      <div id="packsPanel-skins" class="sub-panel" style="display:none">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">云端皮肤包（GitHub zime-packs）</div>
+              <div class="card-sub">一键下载安装官方与精选 JSON 皮肤包，支持动态 SVG 与暗亮双色</div>
+            </div>
+            <div class="head-controls">
+              <button class="btn btn-sm" onclick="importLocalZskin()">导入本地 .zskin</button>
+              <button class="btn btn-sm btn-primary" onclick="loadCloudSkins()">刷新云端皮肤</button>
+            </div>
+          </div>
+          <div id="cloudSkinsGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px">
+            <div class="card-sub">正在准备拉取云端皮肤列表...</div>
+          </div>
         </div>
       </div>
 
@@ -1130,6 +1156,65 @@
           <div class="card-sub">清空配置但保留已下载的本地 packs 文件</div>
         </div>
         <button class="btn btn-danger" onclick="resetDefaults()">清空配置</button>
+      </div>
+    </section>
+
+    <!-- ==================== SKINS / APPEARANCE ==================== -->
+    <section class="section" id="tab-skins">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="card-title">JSON 皮肤系统</div>
+            <div class="card-sub">候选窗、软键盘与浮动状态栏完全由 JSON 驱动，支持图片、动图与动态 SVG</div>
+          </div>
+          <div class="head-controls">
+            <button class="btn btn-sm" onclick="importLocalZskin()">导入 .zskin</button>
+            <button class="btn btn-sm btn-primary" onclick="openSkinEditorWindow()">打开皮肤编辑器</button>
+          </div>
+        </div>
+        <div class="setting-row" style="display:flex;align-items:center;justify-content:space-between;padding:10px 0;border-bottom:1px solid var(--border)">
+          <div>
+            <div style="font-weight:600">色彩模式</div>
+            <div class="card-sub">自动跟随系统亮/暗色或强制使用皮肤指定变体</div>
+          </div>
+          <select id="skinThemeMode" class="select" onchange="saveSkinQuickSettings()">
+            <option value="system">跟随系统</option>
+            <option value="light">始终浅色</option>
+            <option value="dark">始终深色</option>
+          </select>
+        </div>
+        <div class="setting-row" style="display:flex;align-items:center;justify-content:space-between;padding:10px 0;border-bottom:1px solid var(--border)">
+          <div>
+            <div style="font-weight:600">浮动状态栏</div>
+            <div class="card-sub">显示可拖拽的 JSON 驱动状态栏（中/英、标点、繁/简、软键盘、设置）</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="skinStatusBarToggle" onchange="saveSkinQuickSettings()"><span class="slider"></span></label>
+        </div>
+        <div class="setting-row" style="display:flex;align-items:center;justify-content:space-between;padding:10px 0">
+          <div>
+            <div style="font-weight:600">动画帧率上限</div>
+            <div class="card-sub">仅在候选窗或状态栏可见且包含动效时渲染</div>
+          </div>
+          <select id="skinMaxFps" class="select" onchange="saveSkinQuickSettings()">
+            <option value="15">15 FPS (最省电)</option>
+            <option value="30">30 FPS (推荐)</option>
+            <option value="60">60 FPS (最丝滑)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="card-title">本地已安装皮肤</div>
+            <div class="card-sub">点击即可立即切换生效</div>
+          </div>
+          <div class="head-controls">
+            <button class="btn btn-sm" onclick="goToResourceSkins()">去资源中心获取更多 →</button>
+            <button class="btn btn-sm" onclick="loadSkinsTab()">刷新列表</button>
+          </div>
+        </div>
+        <div id="installedSkinsGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px"></div>
       </div>
     </section>
 

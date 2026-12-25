@@ -1,7 +1,8 @@
 use crate::logger::current_unix_ts;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use zime_core::context::is_cjk_char;
 use zime_core::pinyin::id_to_syllable;
 use zime_core::{
@@ -19,6 +20,72 @@ pub enum UserProfileMode {
     InMemory,
 }
 
+/// Coalescing background saver so serializing and writing multi-megabyte `user_profile.json`
+/// never blocks the typing/IPC thread on `Enter`, `Space`, `focus_out`, or `focus_in`.
+#[derive(Clone)]
+struct AsyncProfileSaver {
+    state: Arc<(Mutex<SaverState>, Condvar)>,
+}
+
+#[derive(Default)]
+struct SaverState {
+    pending: Option<(Arc<UserLexiconView>, PathBuf)>,
+    stop: bool,
+    started: bool,
+}
+
+impl AsyncProfileSaver {
+    fn new() -> Self {
+        Self {
+            state: Arc::new((Mutex::new(SaverState::default()), Condvar::new())),
+        }
+    }
+
+    fn ensure_started(&self) {
+        let mut st = self.state.0.lock().unwrap();
+        if st.started {
+            return;
+        }
+        st.started = true;
+        let state = Arc::clone(&self.state);
+        thread::Builder::new()
+            .name("zime-profile-saver".to_string())
+            .spawn(move || loop {
+                let job = {
+                    let mut guard = state.0.lock().unwrap();
+                    while guard.pending.is_none() && !guard.stop {
+                        guard = state.1.wait(guard).unwrap();
+                    }
+                    if let Some(j) = guard.pending.take() {
+                        j
+                    } else {
+                        break;
+                    }
+                };
+                let (view, path) = job;
+                let _ = UserProfileManager::save_profile_file_compact(&view.profile, &path);
+            })
+            .ok();
+    }
+
+    fn enqueue(&self, view: Arc<UserLexiconView>, path: PathBuf) {
+        self.ensure_started();
+        let mut st = self.state.0.lock().unwrap();
+        st.pending = Some((view, path));
+        self.state.1.notify_one();
+    }
+}
+
+impl Drop for AsyncProfileSaver {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.state) == 1 {
+            let mut st = self.state.0.lock().unwrap();
+            st.stop = true;
+            self.state.1.notify_all();
+        }
+    }
+}
+
 /// Cross-platform owner of the mutable `UserProfile`, personalized learning state, disk
 /// persistence, and compiled immutable `Arc<UserLexiconView>` snapshots handed to `zime-core`.
 pub struct UserProfileManager {
@@ -31,6 +98,7 @@ pub struct UserProfileManager {
     recent_committed: Vec<(String, u64)>,
     commits_since_save: usize,
     last_saved_vocab_count: usize,
+    saver: AsyncProfileSaver,
 }
 
 impl UserProfileManager {
@@ -48,6 +116,16 @@ impl UserProfileManager {
         profile.half_life_hours = half_life_hours;
         // Drop any legacy coordinate-poisoned code_prefs keys (`@(0.72,0.77)...`) from earlier touchscreen builds.
         profile.code_prefs.retain(|k, _| !k.contains("@("));
+        // Keep `user_profile.json` lean by pruning heavily decayed stale n-grams and zero-commit residues on startup.
+        let has_dead_entries = profile.zh_words.iter().any(|w| w.count.commits == 0)
+            || profile.en_words.iter().any(|w| w.count.commits == 0)
+            || profile.unigrams.values().any(|c| c.commits == 0)
+            || profile.code_prefs.values().any(|c| c.commits == 0);
+        if has_dead_entries
+            || profile.unigrams.len() + profile.bigrams.len() + profile.trigrams.len() > 20_000
+        {
+            profile.prune_stale(current_unix_ts(), 0.25);
+        }
         let last_saved_vocab_count =
             profile.zh_words.len() + profile.en_words.len() + profile.custom_phrases.len();
         let view = Arc::new(UserLexiconView::build(profile.clone(), base_lexicon));
@@ -61,6 +139,7 @@ impl UserProfileManager {
             recent_committed: Vec::new(),
             commits_since_save: 0,
             last_saved_vocab_count,
+            saver: AsyncProfileSaver::new(),
         }
     }
 
@@ -72,14 +151,26 @@ impl UserProfileManager {
     }
 
     pub fn save_profile_file(profile: &UserProfile, path: &Path) -> Result<(), String> {
+        Self::save_profile_file_compact(profile, path)
+    }
+
+    pub fn save_profile_file_compact(profile: &UserProfile, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = fs::create_dir_all(parent);
             }
         }
-        let text = profile.to_json_pretty()?;
-        fs::write(path, text)
-            .map_err(|e| format!("保存用户画像 {} 失败: {}", path.display(), e))
+        let bytes = serde_json::to_vec(profile)
+            .map_err(|e| format!("序列化用户画像失败: {}", e))?;
+        let tmp_path = path.with_extension("json.tmp");
+        fs::write(&tmp_path, bytes)
+            .map_err(|e| format!("写入临时用户画像 {} 失败: {}", tmp_path.display(), e))?;
+        if fs::rename(&tmp_path, path).is_err() {
+            let _ = fs::remove_file(path);
+            fs::rename(&tmp_path, path)
+                .map_err(|e| format!("替换用户画像 {} 失败: {}", path.display(), e))?;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -159,17 +250,33 @@ impl UserProfileManager {
         Ok(Some(path.clone()))
     }
 
+    /// Schedule a non-blocking coalesced background save using the immutable `Arc<UserLexiconView>`.
+    pub fn schedule_background_save(&mut self) {
+        let Some(path) = &self.profile_path else {
+            return;
+        };
+        self.saver.enqueue(Arc::clone(&self.view), path.clone());
+        self.commits_since_save = 0;
+        self.last_saved_vocab_count =
+            self.profile.zh_words.len() + self.profile.en_words.len() + self.profile.custom_phrases.len();
+    }
+
+    pub fn bump_dirty_count(&mut self, n: usize) {
+        self.commits_since_save += n;
+    }
+
     pub fn autosave_if_due(&mut self) {
         self.commits_since_save += 1;
-        let cur_vocab = self.profile.zh_words.len() + self.profile.en_words.len();
-        if self.commits_since_save >= 5 || cur_vocab != self.last_saved_vocab_count {
-            let _ = self.save_if_persistent();
+        let cur_vocab =
+            self.profile.zh_words.len() + self.profile.en_words.len() + self.profile.custom_phrases.len();
+        if self.commits_since_save >= 8 || cur_vocab != self.last_saved_vocab_count {
+            self.schedule_background_save();
         }
     }
 
     pub fn flush_if_dirty(&mut self) {
         if self.commits_since_save > 0 {
-            let _ = self.save_if_persistent();
+            self.schedule_background_save();
         }
     }
 
@@ -358,6 +465,7 @@ impl UserProfileManager {
         );
     }
 
+    /// Record a commit batch while rebuilding `UserLexiconView` and scheduling async save **at most once**.
     pub fn record_commit_segments_at_with_emoji(
         &mut self,
         engine: &ZimeEngine,
@@ -366,6 +474,50 @@ impl UserProfileManager {
         from_partial_selection: bool,
         emoji: Option<&EmojiMapper>,
         now_ts: u64,
+    ) {
+        self.record_commit_segments_inner(
+            engine,
+            segments,
+            left_context,
+            from_partial_selection,
+            emoji,
+            now_ts,
+            true,
+        );
+    }
+
+    /// Mutate `profile` without rebuilding `UserLexiconView` yet (pair with a single trailing
+    /// `rebuild_view` when flushing a batch of pending commits).
+    pub fn record_commit_segments_deferred_rebuild(
+        &mut self,
+        engine: &ZimeEngine,
+        segments: &[SegmentDetail],
+        left_context: Option<&str>,
+        from_partial_selection: bool,
+        emoji: Option<&EmojiMapper>,
+        now_ts: u64,
+    ) {
+        self.record_commit_segments_inner(
+            engine,
+            segments,
+            left_context,
+            from_partial_selection,
+            emoji,
+            now_ts,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_commit_segments_inner(
+        &mut self,
+        engine: &ZimeEngine,
+        segments: &[SegmentDetail],
+        left_context: Option<&str>,
+        from_partial_selection: bool,
+        emoji: Option<&EmojiMapper>,
+        now_ts: u64,
+        do_rebuild: bool,
     ) {
         let lexicon = engine.lexicon();
         let tokens: Vec<String> = segments
@@ -442,7 +594,7 @@ impl UserProfileManager {
                 && (2..=6).contains(&seg.text.chars().count())
                 && !lexicon.contains_base_zh_word(&seg.text)
             {
-                self.learn_auto_phrase_at(engine, &seg.text, &seg.syl_ids, now_ts);
+                self.learn_auto_phrase_at(engine, &seg.text, &seg.syl_ids, now_ts, true);
             } else if seg.ctx_score > 0.0
                 && !seg.is_typo
                 && contains_custom_symbol(&seg.text)
@@ -497,7 +649,7 @@ impl UserProfileManager {
                                 .iter()
                                 .flat_map(|s| s.syl_ids.iter().copied())
                                 .collect();
-                            self.learn_auto_phrase_at(engine, &word, &syls, now_ts);
+                            self.learn_auto_phrase_at(engine, &word, &syls, now_ts, all_strong_ctx);
                             let raw_all: String = run.iter().map(|s| s.raw.as_str()).collect();
                             let norm_all = normalize_raw_code_for_pref(&raw_all, engine.layout());
                             if norm_all.len() >= 2 {
@@ -537,7 +689,7 @@ impl UserProfileManager {
                 }
                 let run = &segments[start..idx];
                 let compound: String = run.iter().map(|s| s.text.as_str()).collect();
-                if !is_valid_ascii_completion(&compound) {
+                if !is_valid_ascii_completion(&compound) || !is_valid_auto_en_word(&compound) {
                     continue;
                 }
                 let has_digit_or_sep = compound
@@ -659,7 +811,7 @@ impl UserProfileManager {
                             .iter()
                             .flat_map(|s| s.syl_ids.iter().copied())
                             .collect();
-                        self.learn_auto_phrase_at(engine, &word, &syls, now_ts);
+                        self.learn_auto_phrase_at(engine, &word, &syls, now_ts, false);
                         let raw_all: String = run.iter().map(|s| s.raw.as_str()).collect();
                         let norm_all = normalize_raw_code_for_pref(&raw_all, engine.layout());
                         if norm_all.len() >= 2 {
@@ -683,7 +835,7 @@ impl UserProfileManager {
                                     .iter()
                                     .flat_map(|s| s.syl_ids.iter().copied())
                                     .collect();
-                                self.learn_auto_phrase_at(engine, &word, &syls, now_ts);
+                                self.learn_auto_phrase_at(engine, &word, &syls, now_ts, false);
                                 let raw_all: String = sub.iter().map(|s| s.raw.as_str()).collect();
                                 if raw_all.len() >= 2 {
                                     self.profile.record_code_pref(&raw_all, &word, 1.5, now_ts);
@@ -773,9 +925,11 @@ impl UserProfileManager {
                         let mut syls = prev_syls;
                         syls.extend_from_slice(&cur_syls);
                         let combined = format!("{}{}", prev_word, cur_text);
-                        self.learn_auto_phrase_at(engine, &combined, &syls, now_ts);
+                        self.learn_auto_phrase_at(engine, &combined, &syls, now_ts, false);
                         self.last_single_commit = Some((combined, syls, now_ts));
-                        self.rebuild_view(lexicon);
+                        if do_rebuild {
+                            self.rebuild_view(lexicon);
+                        }
                         return;
                     }
                 }
@@ -785,7 +939,9 @@ impl UserProfileManager {
             self.last_single_commit = None;
         }
 
-        self.rebuild_view(lexicon);
+        if do_rebuild {
+            self.rebuild_view(lexicon);
+        }
     }
 
     /// Record a direct raw-English commit (e.g. pressing Enter during composition).
@@ -801,7 +957,7 @@ impl UserProfileManager {
         if !engine.config().user_model.enabled || !(2..=32).contains(&len) {
             return;
         }
-        if !trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
+        if !trimmed.bytes().all(|b| b.is_ascii_alphabetic()) || !is_valid_auto_en_word(trimmed) {
             return;
         }
         self.profile.add_or_boost_en_word(trimmed, 2.0, now_ts);
@@ -840,21 +996,85 @@ impl UserProfileManager {
         word: &str,
         syl_ids: &[u16],
         now_ts: u64,
+        from_strong_context: bool,
     ) {
-        // Common base-corpus words (`lm_uni_count >= 500`, e.g. `有一`) already live in the base
-        // lexicon & LM; reinforcing them as normal unigrams prevents polluting `zh_words` with
-        // OOV-strength custom phrase bonuses that could hijack longer cohesive words (`有一种`).
+        // Common base-corpus words (`lm_uni_count >= 500`, e.g. `有一`) or low-value
+        // particle-bounded / 4-char accidental splices (e.g. `中的`/`的了`/`的话`/`像时对他`)
+        // should live in normal 7-day n-grams rather than 35-day `zh_words` with OOV phrase bonuses.
+        // Explicitly context-/pack-backed OOV terms (e.g. `未审先知`) are allowed up to 6 chars.
         let lm_id = engine.lm().get_id(word);
-        if engine.lm().unigram_count_id(lm_id) >= 500.0 {
+        if engine.lm().unigram_count_id(lm_id) >= 500.0
+            || is_low_value_auto_zh_phrase(word, from_strong_context)
+        {
             self.profile.reinforce_unigram(word, 1.0, now_ts);
             return;
         }
         let syl_strs: Option<Vec<&str>> = syl_ids.iter().map(|&id| id_to_syllable(id)).collect();
         if let Some(parts) = syl_strs {
             let pinyin = parts.join(" ");
-            self.profile.add_or_boost_zh_word(word, &pinyin, 3.5, now_ts);
+            // Strong context-/pack-backed OOV terms keep full persistence weight (3.5) so a
+            // newly learned proper noun/term survives without screen context; stitched fragments
+            // use a conservative initial weight (1.6) to prevent one-off hijacks.
+            let delta = if from_strong_context { 3.5 } else { 1.6 };
+            self.profile.add_or_boost_zh_word(word, &pinyin, delta, now_ts);
         }
     }
+}
+
+/// Filter out auto-stitched multi-character phrases that are structural particle fragments
+/// (e.g. `中的`, `的话`, `的出`, `提交吧`, `改吧`, `在修了在`) or one-off 4-char splices so
+/// they stay in transient 7-day n-grams instead of polluting long-lived `zh_words`.
+/// Repeated-character utterances (e.g. `好好好`, `哈哈哈哈`), context-/pack-confirmed OOV
+/// terms (`未审先知`), and explicit user additions bypass the length/edge guard appropriately.
+fn is_low_value_auto_zh_phrase(word: &str, from_strong_context: bool) -> bool {
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else {
+        return true;
+    };
+    let rest: Vec<char> = chars.collect();
+    if rest.is_empty() {
+        return true;
+    }
+    let char_len = 1 + rest.len();
+    let all_same = rest.iter().all(|&c| c == first);
+    if all_same {
+        return false;
+    }
+    if char_len >= 4 && !from_strong_context {
+        return true;
+    }
+    const TRAIL_PARTICLES: &str = "的了吗呢吧啊着过地得";
+    const LEAD_PARTICLES: &str = "的了吗呢吧啊着过地得之";
+    const SHORT_FUNC_EDGE: &str = "在就和是有";
+    let last = *rest.last().unwrap();
+    if TRAIL_PARTICLES.contains(last) || LEAD_PARTICLES.contains(first) {
+        return true;
+    }
+    if char_len == 2 && (SHORT_FUNC_EDGE.contains(first) || SHORT_FUNC_EDGE.contains(last)) {
+        return true;
+    }
+    false
+}
+
+/// Reject obvious key-mashing / repeated-character ASCII strings (e.g. `hhhhhhhv`, `aaaa`)
+/// from being promoted into long-lived `en_words`.
+fn is_valid_auto_en_word(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    if bytes.len() < 2 {
+        return false;
+    }
+    let mut run = 1usize;
+    for w in bytes.windows(2) {
+        if w[0].eq_ignore_ascii_case(&w[1]) && w[0].is_ascii_alphabetic() {
+            run += 1;
+            if run >= 3 {
+                return false;
+            }
+        } else {
+            run = 1;
+        }
+    }
+    true
 }
 
 /// True if `text` contains an emoji or decorative/technical symbol (excluding ordinary
@@ -964,4 +1184,34 @@ fn normalize_raw_code_for_pref(raw: &str, layout: &zime_core::KeyboardLayout) ->
         i += 1;
     }
     out.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_auto_learning_filters_low_value_zh_and_garbage_en() {
+        // Particle-edge & accidental 4-char splices should stay out of long-lived `zh_words`.
+        for junk in ["中的", "的话", "提交吧", "改吧", "的出", "像时对他", "在修了在", "我在"] {
+            assert!(
+                is_low_value_auto_zh_phrase(junk, false),
+                "expected {junk} to be filtered"
+            );
+        }
+        // Legitimate personal/domain OOV terms, repeated utterances, and strong-context 4-char OOV pass.
+        for good in ["徐支", "陈科", "丽水", "难例", "好好好", "哈哈哈哈", "荷叶鸡", "恐慌度"] {
+            assert!(
+                !is_low_value_auto_zh_phrase(good, false),
+                "expected {good} to be allowed"
+            );
+        }
+        assert!(!is_low_value_auto_zh_phrase("未审先知", true));
+
+        assert!(!is_valid_auto_en_word("hhhhhhhv"));
+        assert!(!is_valid_auto_en_word("aaa"));
+        assert!(!is_valid_auto_en_word("a"));
+        assert!(is_valid_auto_en_word("hello"));
+        assert!(is_valid_auto_en_word("zime4windows"));
+    }
 }

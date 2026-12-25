@@ -1,3 +1,4 @@
+use crate::skin::SkinSettings;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
@@ -188,6 +189,8 @@ pub struct RuntimeConfig {
     pub input: InputSettings,
     #[serde(default)]
     pub ai: Phase3AiSettings,
+    #[serde(default)]
+    pub skin: SkinSettings,
 }
 
 impl Default for RuntimeConfig {
@@ -196,6 +199,7 @@ impl Default for RuntimeConfig {
             engine: EngineConfig::default(),
             input: InputSettings::default(),
             ai: Phase3AiSettings::default(),
+            skin: SkinSettings::default(),
         }
     }
 }
@@ -206,6 +210,7 @@ impl RuntimeConfig {
             engine: EngineConfig::empty(),
             input: InputSettings::default(),
             ai: Phase3AiSettings::default(),
+            skin: SkinSettings::default(),
         }
     }
 

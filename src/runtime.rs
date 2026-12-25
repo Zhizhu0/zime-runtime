@@ -1,6 +1,10 @@
 use crate::config::{InputSettings, Phase3AiSettings, PunctuationMode, RuntimeConfig, ScriptMode};
 use crate::context_manager::ContextManager;
 use crate::events::{self, BusEvent};
+use crate::feedback::{
+    CommitFeedbackTracker, HardExampleSnapshot, PendingCommit, ReadyCommit, RetypeResolution,
+    RetypeSkipReason,
+};
 use crate::loader::{AssetLoader, EmojiFilesStamp, LoadedAssets};
 use crate::logger::log_line;
 use crate::packs;
@@ -151,19 +155,6 @@ struct ActiveAiSuggestion {
     margin: Option<f64>,
 }
 
-#[derive(Debug, Clone)]
-struct HardExampleSnapshot {
-    page: String,
-    left: String,
-    right: String,
-    keys: String,
-    compressed_candidates: String,
-    top1: String,
-    ai_suggestion: String,
-    ai_shown: bool,
-    ai_margin: Option<f64>,
-}
-
 /// Preloaded runtime bundle built off the main thread for instant cold-start boot.
 pub struct PreloadedRuntime {
     pub config: RuntimeConfig,
@@ -207,6 +198,13 @@ pub struct ZimeRuntime {
     /// `rolling_left` which trims trailing whitespace for N-gram/AI context). Used for smart
     /// punctuation such as emitting ASCII `.` immediately after a digit.
     immediate_left_tail: String,
+    /// True only when the most recent user input/commit was an ASCII digit (`0`-`9`).
+    /// Never set by passive `update_surrounding_context` refreshes; combined with
+    /// `immediate_left_tail` so `.` emits ASCII `.` only when both conditions hold.
+    last_input_was_digit: bool,
+    /// Records the last idle passthrough key handled in `test_key` so Chromium/Electron hosts
+    /// that also invoke `process_key` on uneaten keys do not double-apply Backspace/char pushes.
+    last_test_passthrough_key: Option<KeyCode>,
     /// Cross-sentence sliding window of the latest ~50 committed characters (preserved across
     /// idle `Enter` sends in chat apps and focus bounces; expires after `RECENT_COMMITTED_TTL`).
     recent_committed: String,
@@ -220,6 +218,7 @@ pub struct ZimeRuntime {
     ai_generation_id: u64,
     ai_suggestion: Option<ActiveAiSuggestion>,
     pending_hard_snapshot: Option<HardExampleSnapshot>,
+    feedback: CommitFeedbackTracker,
     typing_stats: TypingStatsStore,
 }
 
@@ -314,6 +313,7 @@ impl ZimeRuntime {
             engine: packs::empty_unconfigured_config(app_root),
             input: InputSettings::default(),
             ai: Phase3AiSettings::default(),
+            skin: crate::skin::SkinSettings::default(),
         }
     }
 
@@ -400,6 +400,8 @@ impl ZimeRuntime {
             last_paired_punct_key: None,
             rolling_left: String::new(),
             immediate_left_tail: String::new(),
+            last_input_was_digit: false,
+            last_test_passthrough_key: None,
             recent_committed: String::new(),
             last_commit_time: None,
             active_right_context: String::new(),
@@ -411,6 +413,7 @@ impl ZimeRuntime {
             ai_generation_id: 0,
             ai_suggestion: None,
             pending_hard_snapshot: None,
+            feedback: CommitFeedbackTracker::new(),
             typing_stats,
         }
     }
@@ -513,6 +516,34 @@ impl ZimeRuntime {
 
     pub fn config(&self) -> &RuntimeConfig {
         &self.config
+    }
+
+    pub fn skin_manager(&self) -> crate::skin::SkinManager {
+        crate::skin::SkinManager::new(&self.app_root)
+    }
+
+    pub fn skin_settings(&self) -> crate::skin::SkinSettings {
+        self.config.skin.clone()
+    }
+
+    pub fn update_skin_settings(
+        &mut self,
+        skin: crate::skin::SkinSettings,
+    ) -> Result<(), String> {
+        self.config.skin = skin;
+        let _ = self.config.save_to_file(&self.config_path);
+        events::publish(BusEvent::ConfigChanged);
+        if let Some(cb) = &self.event_notifier {
+            cb(RuntimeEvent::ConfigChanged);
+        }
+        Ok(())
+    }
+
+    pub fn notify_skin_updated(&self) {
+        events::publish(BusEvent::ConfigChanged);
+        if let Some(cb) = &self.event_notifier {
+            cb(RuntimeEvent::ConfigChanged);
+        }
     }
 
     pub fn engine(&self) -> &ZimeEngine {
@@ -702,7 +733,150 @@ impl ZimeRuntime {
         self.ai_generation_id = self.ai_generation_id.wrapping_add(1);
         self.ai_suggestion = None;
         self.rebuild_display_entries();
+        if self.config.ai.collect_hard_examples && self.comp.is_active() {
+            let full_len = self.comp.committed_text().chars().count() + self.comp.remaining_len();
+            if full_len >= 2 {
+                let snap = self.capture_hard_example_snapshot(None);
+                self.feedback.observe_active_composition(snap);
+            }
+        }
         self.dispatch_nlm_async();
+    }
+
+    fn apply_ready_commits_batch(&mut self, ready: Vec<ReadyCommit>) {
+        if ready.is_empty() {
+            return;
+        }
+        let n = ready.len();
+        for rc in ready {
+            for (raw, top1_txt) in rc.rejected_top1s {
+                if !top1_txt.is_empty() {
+                    self.user_store
+                        .demote_rejected_top1(&self.engine, &raw, &top1_txt);
+                }
+            }
+            let left_opt = if rc.left_context.is_empty() {
+                None
+            } else {
+                Some(rc.left_context.as_str())
+            };
+            self.user_store.record_commit_segments_deferred_rebuild(
+                &self.engine,
+                &rc.segments,
+                left_opt,
+                rc.from_partial_selection,
+                Some(&self.emoji_mapper),
+                rc.now_ts,
+            );
+        }
+        self.user_store.rebuild_view(self.engine.lexicon());
+        for _ in 0..n.saturating_sub(1) {
+            self.user_store.bump_dirty_count(1);
+        }
+        self.user_store.autosave_if_due();
+    }
+
+    fn flush_feedback_commits(&mut self, force_all: bool) {
+        let ready = self.feedback.drain_ready(Instant::now(), force_all);
+        self.apply_ready_commits_batch(ready);
+    }
+
+    fn handle_retype_resolution(&mut self, res: RetypeResolution) {
+        match res {
+            RetypeResolution::Matched(m) => {
+                if let Some((raw, deleted_word)) = m.demote_deleted_word {
+                    if !deleted_word.is_empty() && deleted_word != m.target {
+                        self.user_store
+                            .demote_rejected_top1(&self.engine, &raw, &deleted_word);
+                        self.user_store.autosave_if_due();
+                    }
+                }
+                if self.config.ai.collect_hard_examples {
+                    log_line(
+                        "COMP",
+                        &format!(
+                            "retype kind={} aborted='{}' retyped='{}' target='{}'",
+                            m.kind.as_str(),
+                            m.aborted_keys,
+                            m.retyped_keys,
+                            m.target
+                        ),
+                    );
+                    append_hard_example_jsonl(
+                        &self.app_root,
+                        &HardExampleRecord {
+                            page: &m.snapshot.page,
+                            left: &m.snapshot.left,
+                            right: &m.snapshot.right,
+                            keys: &m.retyped_keys,
+                            compressed_candidates: &m.snapshot.compressed_candidates,
+                            top1: &m.snapshot.top1,
+                            ai_suggestion: &m.snapshot.ai_suggestion,
+                            target: &m.target,
+                            selected_rank: 0,
+                            from_partial_selection: m.kind.as_str() == "retype_stitched",
+                            commit_source: m.kind.as_str(),
+                            ai_accepted: false,
+                            ai_shown: m.snapshot.ai_shown,
+                            ai_margin: m.snapshot.ai_margin,
+                            aborted_keys: Some(&m.aborted_keys),
+                        },
+                    );
+                }
+            }
+            RetypeResolution::Skipped {
+                reason,
+                aborted_keys,
+                retyped_keys,
+                target,
+            } => {
+                if reason == RetypeSkipReason::FarKeyMultiError {
+                    log_line(
+                        "COMP",
+                        &format!(
+                            "retype_skip reason=far_key aborted='{}' retyped='{}' target='{}'",
+                            aborted_keys, retyped_keys, target
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_pending_commit(
+        &mut self,
+        final_text: &str,
+        raw_keys: String,
+        segments: Vec<zime_core::SegmentDetail>,
+        left_context: String,
+        from_partial_selection: bool,
+        rejected_top1s: Vec<(String, String)>,
+        is_ai_completion: bool,
+        snapshot: Option<HardExampleSnapshot>,
+    ) {
+        let char_len = final_text.chars().count();
+        let entry = PendingCommit {
+            orig_text: final_text.to_string(),
+            remaining_chars: char_len,
+            orig_chars: char_len,
+            raw_keys,
+            segments,
+            left_context,
+            from_partial_selection,
+            rejected_top1s,
+            is_ai_completion,
+            snapshot,
+            created_at: Instant::now(),
+            now_ts: self.user_store.effective_now_ts(),
+        };
+        let (ready, retype_res) =
+            self.feedback
+                .push_commit(entry, self.engine.layout(), Instant::now());
+        self.apply_ready_commits_batch(ready);
+        if let Some(res) = retype_res {
+            self.handle_retype_resolution(res);
+        }
     }
 
     /// Bind the Phase 3 non-blocking background NLM callback to `SharedRuntime` via a weak handle.
@@ -806,11 +980,6 @@ impl ZimeRuntime {
                 let mut segs = self.comp.committed_segments().to_vec();
                 segs.extend(cand.segments.iter().cloned());
                 let final_text = format!("{}{}", self.comp.committed_text(), cand.text);
-                let left_opt = if self.rolling_left.is_empty() {
-                    None
-                } else {
-                    Some(self.rolling_left.as_str())
-                };
                 let all = self.comp.all_candidates();
                 let top1_txt = all.first().map(|c| c.text.clone()).unwrap_or_default();
                 let ai_rank_in_coarse = all
@@ -830,19 +999,13 @@ impl ZimeRuntime {
                     self.pending_hard_snapshot = None;
                     None
                 };
+                let mut rejected_top1s = Vec::new();
                 if !active.is_completion && !top1_txt.is_empty() && top1_txt != final_text {
-                    self.user_store
-                        .demote_rejected_top1(&self.engine, &raw_code, &top1_txt);
+                    rejected_top1s.push((raw_code.clone(), top1_txt.clone()));
                 }
-                self.user_store.record_commit_segments_with_emoji(
-                    &self.engine,
-                    &segs,
-                    left_opt,
-                    from_partial,
-                    Some(&self.emoji_mapper),
-                );
-                self.user_store.autosave_if_due();
-                if let Some(snap) = hard_snap {
+                let full_raw_keys: String = segs.iter().map(|s| s.raw.as_str()).collect();
+                let left_before = self.rolling_left.clone();
+                if let Some(snap) = hard_snap.as_ref() {
                     if !snap.top1.is_empty() && snap.top1 != final_text {
                         append_hard_example_jsonl(
                             &self.app_root,
@@ -865,10 +1028,33 @@ impl ZimeRuntime {
                                 ai_accepted: true,
                                 ai_shown: true,
                                 ai_margin: snap.ai_margin.or(active.margin),
+                                aborted_keys: None,
                             },
                         );
                     }
                 }
+                let snap_for_pending = hard_snap.or_else(|| {
+                    if self.config.ai.collect_hard_examples && !active.is_completion {
+                        Some(self.capture_hard_example_snapshot(Some(cand.text.clone())))
+                    } else {
+                        None
+                    }
+                });
+                let pending_keys = if full_raw_keys.is_empty() {
+                    raw_code
+                } else {
+                    full_raw_keys
+                };
+                self.enqueue_pending_commit(
+                    &final_text,
+                    pending_keys,
+                    segs,
+                    left_before,
+                    from_partial,
+                    rejected_top1s,
+                    active.is_completion,
+                    snap_for_pending,
+                );
                 let out_text = self.convert_output_script(&final_text);
                 self.append_rolling_left(&final_text);
                 self.clear_composition();
@@ -1169,12 +1355,16 @@ impl ZimeRuntime {
         self.touch_activity();
         self.shortcuts.disarm_modifier();
         if switched_session {
+            self.flush_feedback_commits(true);
             if self.comp.is_active() {
                 self.log_comp_interrupt("focus_switch");
             }
             self.clear_composition();
+            self.feedback.clear_aborted();
             self.rolling_left.clear();
             self.immediate_left_tail.clear();
+            self.last_input_was_digit = false;
+            self.last_test_passthrough_key = None;
             self.active_right_context.clear();
             self.paired_punct_open.clear();
             self.last_paired_punct_key = None;
@@ -1185,11 +1375,15 @@ impl ZimeRuntime {
 
     pub fn on_focus_out(&mut self) {
         self.shortcuts.disarm_modifier();
+        self.flush_feedback_commits(true);
         if self.comp.is_active() {
             self.log_comp_interrupt("focus_out");
         }
         self.clear_composition();
+        self.feedback.clear_aborted();
         self.immediate_left_tail.clear();
+        self.last_input_was_digit = false;
+        self.last_test_passthrough_key = None;
         self.paired_punct_open.clear();
         self.last_paired_punct_key = None;
         self.user_store.flush_if_dirty();
@@ -1197,11 +1391,15 @@ impl ZimeRuntime {
 
     pub fn on_reset(&mut self) {
         self.shortcuts.disarm_modifier();
+        self.flush_feedback_commits(true);
         if self.comp.is_active() {
             self.log_comp_interrupt("reset");
         }
         self.clear_composition();
+        self.feedback.clear_aborted();
         self.immediate_left_tail.clear();
+        self.last_input_was_digit = false;
+        self.last_test_passthrough_key = None;
         self.paired_punct_open.clear();
         self.last_paired_punct_key = None;
     }
@@ -1226,10 +1424,32 @@ impl ZimeRuntime {
         }
     }
 
+    /// Returns true when `incoming_left` matches the exact text right before trailing digits that
+    /// the user just typed (e.g. Chromium/Electron `ITextStoreACP` lagging behind `WM_CHAR` by 1+
+    /// keystrokes), so a stale context snapshot does not wipe out the just-typed digit.
+    fn is_stale_before_recent_digits(&self, incoming_left: &str) -> bool {
+        if !self.last_input_was_digit {
+            return false;
+        }
+        let tail = self.immediate_left_tail.as_str();
+        let trimmed = tail.trim_end_matches(|c: char| c.is_ascii_digit());
+        !trimmed.is_empty() && trimmed.len() < tail.len() && incoming_left.ends_with(trimmed)
+    }
+
     pub fn update_surrounding_context(&mut self, left: &str, right: &str) {
         let left_no_zw = left.trim_matches(|c: char| c == '\u{FEFF}' || c == '\u{200B}');
         if !left_no_zw.is_empty() {
-            self.set_immediate_left_tail(left_no_zw);
+            if self.is_stale_before_recent_digits(left_no_zw) {
+                log_line(
+                    "PUNCT",
+                    &format!(
+                        "ignore_stale_ctx keep_tail={:?} incoming_left={:?}",
+                        self.immediate_left_tail, left_no_zw
+                    ),
+                );
+            } else {
+                self.set_immediate_left_tail(left_no_zw);
+            }
         }
         let lt = left_no_zw.trim_end();
         let rt = right
@@ -1268,6 +1488,7 @@ impl ZimeRuntime {
     ) {
         self.rolling_left = left.to_string();
         self.set_immediate_left_tail(left);
+        self.last_input_was_digit = false;
         self.recent_committed.clear();
         self.active_right_context = right.to_string();
         self.context_mgr
@@ -1281,6 +1502,8 @@ impl ZimeRuntime {
     pub fn clear_context(&mut self) {
         self.rolling_left.clear();
         self.immediate_left_tail.clear();
+        self.last_input_was_digit = false;
+        self.last_test_passthrough_key = None;
         self.recent_committed.clear();
         self.active_right_context.clear();
         self.user_store.clear_recent_context();
@@ -1296,6 +1519,11 @@ impl ZimeRuntime {
             return;
         }
         self.push_immediate_left_tail(text);
+        self.last_input_was_digit = text
+            .chars()
+            .last()
+            .map(|c| c.is_ascii_digit())
+            .unwrap_or(false);
         self.rolling_left.push_str(text);
         let count = self.rolling_left.chars().count();
         if count > 64 {
@@ -1643,8 +1871,9 @@ impl ZimeRuntime {
             .unwrap_or(false)
     }
 
-    /// Returns true when `period_after_digit_english` is enabled and pressing `.` immediately
-    /// follows an ASCII digit (`0`-`9`).
+    /// Returns true when `period_after_digit_english` is enabled and pressing `.` should emit
+    /// ASCII `.`: when composing, the current preview ends with an ASCII digit; when idle, BOTH
+    /// the last user input AND the immediately preceding left-context character are ASCII digits.
     #[inline]
     fn is_period_after_digit_english(&self, ch: char) -> bool {
         if !self.config.input.period_after_digit_english || !(ch == '.' || ch == '。') {
@@ -1653,11 +1882,13 @@ impl ZimeRuntime {
         if self.comp.is_active() {
             self.composing_preview_ends_with_digit()
         } else {
-            self.immediate_left_tail
-                .chars()
-                .last()
-                .map(|c| c.is_ascii_digit())
-                .unwrap_or(false)
+            self.last_input_was_digit
+                && self
+                    .immediate_left_tail
+                    .chars()
+                    .last()
+                    .map(|c| c.is_ascii_digit())
+                    .unwrap_or(false)
         }
     }
 
@@ -1827,6 +2058,74 @@ impl ZimeRuntime {
         }
     }
 
+    /// Shared idle passthrough state maintenance invoked by BOTH `test_key` and `process_key`
+    /// (for uneaten keys while idle), because Chromium/Electron/WorkBuddy/WinUI TSF hosts may
+    /// call `OnKeyDown` (`process_key`) directly without invoking `OnTestKeyDown` (`test_key`).
+    fn handle_idle_passthrough_key(
+        &mut self,
+        key: KeyCode,
+        ch_str: &str,
+        mods: Modifiers,
+        from_test_key: bool,
+    ) {
+        if self.is_composing() {
+            return;
+        }
+        if !from_test_key {
+            if self.last_test_passthrough_key.take() == Some(key) {
+                return;
+            }
+        }
+        if mods.ctrl || mods.alt {
+            self.immediate_left_tail.clear();
+            self.last_input_was_digit = false;
+            self.last_test_passthrough_key = if from_test_key { Some(key) } else { None };
+            return;
+        }
+        if key == KeyCode::Backspace {
+            if let Some(popped) = self.rolling_left.pop() {
+                if self.recent_committed.ends_with(popped) {
+                    self.recent_committed.pop();
+                }
+            }
+            self.feedback.on_idle_backspace(Instant::now());
+            self.immediate_left_tail.pop();
+            self.last_input_was_digit = false;
+            self.rollback_paired_punct_on_backspace();
+        } else if key == KeyCode::Enter {
+            if let Some(res) = self.feedback.finalize_aborted(self.engine.layout(), Instant::now()) {
+                self.handle_retype_resolution(res);
+            }
+            self.flush_feedback_commits(true);
+            self.rolling_left.clear();
+            self.immediate_left_tail.clear();
+            self.last_input_was_digit = false;
+            self.append_recent_committed_boundary();
+            self.active_right_context.clear();
+            self.last_paired_punct_key = None;
+            self.trigger_context_capture(false);
+        } else if matches!(
+            key,
+            KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Tab
+                | KeyCode::Escape
+        ) {
+            self.feedback.clear_aborted();
+            self.immediate_left_tail.clear();
+            self.last_input_was_digit = false;
+        } else if let Some(pt_ch) = Self::resolve_passthrough_char(key, ch_str, mods) {
+            let mut buf = [0u8; 4];
+            self.push_immediate_left_tail(pt_ch.encode_utf8(&mut buf));
+            self.last_input_was_digit = pt_ch.is_ascii_digit();
+        }
+        self.last_test_passthrough_key = if from_test_key { Some(key) } else { None };
+    }
+
     // ---- Two-phase Key Handling (TestKey + ProcessKey) ----
 
     /// Phase 1: Test whether `key` should be eaten by the IME (and handle lone modifier taps /
@@ -1858,9 +2157,7 @@ impl ZimeRuntime {
 
         // Unmatched Ctrl/Alt combos pass straight through to the app
         if mods.ctrl || mods.alt {
-            if !self.is_composing() {
-                self.immediate_left_tail.clear();
-            }
+            self.handle_idle_passthrough_key(key, ch_str, mods, true);
             return KeyOutcome {
                 eaten: false,
                 passthrough: self.passthrough,
@@ -1869,44 +2166,11 @@ impl ZimeRuntime {
             };
         }
 
-        // Idle Enter/Backspace rolling-left & context trigger maintenance
-        if !self.is_composing() {
-            if key == KeyCode::Backspace {
-                if let Some(popped) = self.rolling_left.pop() {
-                    if self.recent_committed.ends_with(popped) {
-                        self.recent_committed.pop();
-                    }
-                }
-                self.immediate_left_tail.pop();
-                self.rollback_paired_punct_on_backspace();
-            } else if key == KeyCode::Enter {
-                self.rolling_left.clear();
-                self.immediate_left_tail.clear();
-                self.append_recent_committed_boundary();
-                self.active_right_context.clear();
-                self.last_paired_punct_key = None;
-                self.trigger_context_capture(false);
-            } else if matches!(
-                key,
-                KeyCode::Left
-                    | KeyCode::Right
-                    | KeyCode::Up
-                    | KeyCode::Down
-                    | KeyCode::PageUp
-                    | KeyCode::PageDown
-                    | KeyCode::Tab
-                    | KeyCode::Escape
-            ) {
-                self.immediate_left_tail.clear();
-            }
-        }
-
         let eaten = self.should_eat_key(key, ch_str, mods);
-        if !eaten && !self.is_composing() {
-            if let Some(pt_ch) = Self::resolve_passthrough_char(key, ch_str, mods) {
-                let mut buf = [0u8; 4];
-                self.push_immediate_left_tail(pt_ch.encode_utf8(&mut buf));
-            }
+        if !eaten {
+            self.handle_idle_passthrough_key(key, ch_str, mods, true);
+        } else {
+            self.last_test_passthrough_key = None;
         }
         KeyOutcome {
             eaten,
@@ -2033,6 +2297,7 @@ impl ZimeRuntime {
         // keys (Backspace, Enter, Space, digits, English punctuation, unmapped symbols, etc.)
         // are NEVER hijacked into composition mode!
         if !self.should_eat_key(key, ch_str, mods) {
+            self.handle_idle_passthrough_key(key, ch_str, mods, false);
             return KeyOutcome {
                 eaten: false,
                 passthrough: self.passthrough,
@@ -2083,6 +2348,7 @@ impl ZimeRuntime {
                         self.user_store.autosave_if_due();
                     }
                     self.log_comp_interrupt("enter_raw");
+                    self.feedback.clear_peak_comp();
                     self.clear_composition();
                     self.append_rolling_left(&final_text);
                     return self.commit_outcome(final_text);
@@ -2114,12 +2380,16 @@ impl ZimeRuntime {
                     }
                     self.page = 0;
                     self.selected_in_page = 0;
+                    if !self.comp.is_active() {
+                        self.feedback.record_comp_abort(Instant::now());
+                    }
                     self.on_composition_mutated();
                     self.emit(RuntimeEvent::CandidateChanged);
                     return self.preedit_outcome();
                 }
                 KeyCode::Escape => {
                     self.log_comp_interrupt("escape");
+                    self.feedback.record_comp_abort(Instant::now());
                     self.clear_composition();
                     return KeyOutcome {
                         eaten: true,
@@ -2193,10 +2463,24 @@ impl ZimeRuntime {
 
         // Idle direct punctuation (only active in Chinese punctuation mode)
         if !self.comp.is_active() && self.is_direct_idle_punctuation(ch) {
-            if self.is_period_after_digit_english(ch) {
-                self.last_paired_punct_key = None;
-                self.append_rolling_left(".");
-                return self.commit_outcome(".".to_string());
+            if (ch == '.' || ch == '。') && self.config.input.period_after_digit_english {
+                let is_en_dot = self.is_period_after_digit_english(ch);
+                log_line(
+                    "PUNCT",
+                    &format!(
+                        "idle_period ch={:?} key={:?} last_digit={} tail={:?} -> {}",
+                        ch,
+                        key,
+                        self.last_input_was_digit,
+                        self.immediate_left_tail,
+                        if is_en_dot { "." } else { "zh" }
+                    ),
+                );
+                if is_en_dot {
+                    self.last_paired_punct_key = None;
+                    self.append_rolling_left(".");
+                    return self.commit_outcome(".".to_string());
+                }
             }
             if let Some(out_sym) = self.resolve_direct_idle_punctuation(ch) {
                 self.append_rolling_left(&out_sym);
@@ -2458,37 +2742,30 @@ impl ZimeRuntime {
                                 ),
                             );
                         }
-                        let left_opt = if self.rolling_left.is_empty() {
-                            None
-                        } else {
-                            Some(self.rolling_left.as_str())
-                        };
+                        let mut rejected_top1s = Vec::new();
                         if let Some((raw, top1_txt)) = rejected_top1 {
                             if top1_txt != final_text {
-                                self.user_store
-                                    .demote_rejected_top1(&self.engine, &raw, &top1_txt);
+                                rejected_top1s.push((raw, top1_txt));
                             }
                         }
                         let top1_txt = self
-                    .comp
-                    .all_candidates()
-                    .first()
-                    .map(|c| c.text.clone())
-                    .unwrap_or_default();
-                let raw_code = self.comp.remaining_raw();
-                if !top1_txt.is_empty() && top1_txt != final_text {
-                    self.user_store
-                        .demote_rejected_top1(&self.engine, &raw_code, &top1_txt);
-                }
-                self.user_store.record_commit_segments_with_emoji(
-                            &self.engine,
-                            &segments,
-                            left_opt,
-                            from_partial_selection,
-                            Some(&self.emoji_mapper),
-                        );
-                        self.user_store.autosave_if_due();
-                        if let Some(snap) = self.pending_hard_snapshot.take() {
+                            .comp
+                            .all_candidates()
+                            .first()
+                            .map(|c| c.text.clone())
+                            .unwrap_or_default();
+                        let raw_code = self.comp.remaining_raw();
+                        if !top1_txt.is_empty() && top1_txt != final_text {
+                            rejected_top1s.push((raw_code.clone(), top1_txt));
+                        }
+                        let pending_snap = self.pending_hard_snapshot.take().or_else(|| {
+                            if self.config.ai.collect_hard_examples {
+                                Some(self.capture_hard_example_snapshot(None))
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(snap) = pending_snap.as_ref() {
                             let ai_rejected =
                                 !snap.ai_suggestion.is_empty() && snap.ai_suggestion != final_text;
                             if core_idx > 0 || from_partial_selection || ai_rejected {
@@ -2509,10 +2786,29 @@ impl ZimeRuntime {
                                         ai_accepted: false,
                                         ai_shown: snap.ai_shown,
                                         ai_margin: snap.ai_margin,
+                                        aborted_keys: None,
                                     },
                                 );
                             }
                         }
+                        let full_raw_keys: String =
+                            segments.iter().map(|s| s.raw.as_str()).collect();
+                        let pending_keys = if full_raw_keys.is_empty() {
+                            raw_code
+                        } else {
+                            full_raw_keys
+                        };
+                        let left_before = self.rolling_left.clone();
+                        self.enqueue_pending_commit(
+                            &final_text,
+                            pending_keys,
+                            segments,
+                            left_before,
+                            from_partial_selection,
+                            rejected_top1s,
+                            false,
+                            pending_snap,
+                        );
                         self.display_entries.clear();
                         self.page = 0;
                         self.selected_in_page = 0;
@@ -2904,6 +3200,7 @@ impl ZimeRuntime {
             engine: packs::empty_unconfigured_config(&self.app_root),
             input: InputSettings::default(),
             ai: Phase3AiSettings::default(),
+            skin: self.config.skin.clone(),
         };
         self.reload_engine(cfg.clone())?;
         Ok(cfg)
@@ -3030,13 +3327,10 @@ impl ZimeRuntime {
         let layout: KeyboardLayout =
             serde_json::from_str(&txt).map_err(|e| format!("解析键盘布局 JSON 失败: {}", e))?;
         let raw_val: serde_json::Value = serde_json::from_str(&txt).unwrap_or_default();
-        let mut key_groups: HashMap<char, Vec<char>> = raw_val
+        let key_groups: HashMap<char, Vec<char>> = raw_val
             .get("key_groups")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
-        if key_groups.contains_key(&'2') && key_groups.contains_key(&'9') {
-            key_groups.entry('1').or_insert_with(|| vec![';']);
-        }
         let mut cfg = self.config.clone();
         cfg.engine.spatial.layout_name = if id.trim().is_empty() {
             layout.name.clone()
@@ -4064,13 +4358,13 @@ mod tests {
             Some(".")
         );
 
-        // 4) `3`, `4`, `Backspace` still leaves `3` -> `.` outputs `.`
+        // 4) `3`, `4`, `Backspace`: last input was Backspace (NOT a digit) -> Chinese `。`
         rt.test_key(KeyCode::Digit(3), "3", Modifiers::default(), true);
         rt.test_key(KeyCode::Digit(4), "4", Modifiers::default(), true);
         rt.test_key(KeyCode::Backspace, "", Modifiers::default(), true);
         assert_eq!(
             rt.process_key(KeyCode::Period, ".", Modifiers::default()).commit.as_deref(),
-            Some(".")
+            Some("。")
         );
 
         // 5) Digit followed by Space is NOT immediately preceded by a digit -> Chinese `。`
@@ -4081,13 +4375,56 @@ mod tests {
             Some("。")
         );
 
-        // 6) Surrounding context sync: `"2026"` -> `.` ; `"2026 "` (trailing space) -> `。`
+        // 6) Surrounding context sync alone (no preceding digit input) -> Chinese `。`
         rt.update_surrounding_context("2026", "");
+        assert_eq!(
+            rt.process_key(KeyCode::Period, ".", Modifiers::default()).commit.as_deref(),
+            Some("。")
+        );
+        rt.update_surrounding_context("2026 ", "");
+        assert_eq!(
+            rt.process_key(KeyCode::Period, ".", Modifiers::default()).commit.as_deref(),
+            Some("。")
+        );
+
+        // 6b) Last input was a digit (`3`), then surrounding context refreshes to `"3"` -> `.`
+        rt.test_key(KeyCode::Digit(3), "3", Modifiers::default(), true);
+        rt.update_surrounding_context("3", "");
         assert_eq!(
             rt.process_key(KeyCode::Period, ".", Modifiers::default()).commit.as_deref(),
             Some(".")
         );
-        rt.update_surrounding_context("2026 ", "");
+
+        // 6c) Last input was a digit (`3`), then surrounding context changes to non-digit `"你好"` -> `。`
+        rt.test_key(KeyCode::Digit(3), "3", Modifiers::default(), true);
+        rt.update_surrounding_context("你好", "");
+        assert_eq!(
+            rt.process_key(KeyCode::Period, ".", Modifiers::default()).commit.as_deref(),
+            Some("。")
+        );
+
+        // 6d) Chromium/Electron stale TSF cache: committed `"点了"`, typed `3`, then stale context
+        //     `"不对啊，我点了"` (missing `'3'`) arrives before `.` -> MUST still output `.`!
+        rt.clear_context();
+        rt.append_rolling_left("点了");
+        rt.test_key(KeyCode::Digit(3), "3", Modifiers::default(), true);
+        rt.update_surrounding_context("不对啊，我点了", "");
+        assert_eq!(
+            rt.process_key(KeyCode::Period, ".", Modifiers::default()).commit.as_deref(),
+            Some(".")
+        );
+
+        // 6e) Chromium/Electron `process_key`-only host (skips `test_key`): pressing `3` via
+        //     `process_key` directly must still record `last_input_was_digit` + tail so `.` -> `.`.
+        rt.clear_context();
+        assert!(!rt.process_key(KeyCode::Digit(3), "3", Modifiers::default()).eaten);
+        assert_eq!(
+            rt.process_key(KeyCode::Period, ".", Modifiers::default()).commit.as_deref(),
+            Some(".")
+        );
+        // Pressing Backspace via `process_key` directly clears digit state -> `。`.
+        rt.process_key(KeyCode::Digit(2), "2", Modifiers::default());
+        rt.process_key(KeyCode::Backspace, "", Modifiers::default());
         assert_eq!(
             rt.process_key(KeyCode::Period, ".", Modifiers::default()).commit.as_deref(),
             Some("。")
@@ -4307,6 +4644,80 @@ mod tests {
         // 1-key AI autocomplete must NOT pollute single-key code_prefs or hard_examples.jsonl
         assert!(!rt.user_store.profile().code_prefs.contains_key("y"));
         assert!(!tmp_dir.join("data").join("hard_examples.jsonl").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_deleted_commit_does_not_pollute_user_profile_and_retype_captures_feedback() {
+        let mut rt = make_test_runtime();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zime_feedback_retype_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        rt.app_root = tmp_dir.clone();
+        rt.config.ai.collect_hard_examples = true;
+
+        // 1. Commit `nihc`, immediately delete all committed chars -> never enters UserProfile
+        rt.process_key(KeyCode::Char('n'), "n", Modifiers::default());
+        rt.process_key(KeyCode::Char('i'), "i", Modifiers::default());
+        rt.process_key(KeyCode::Char('h'), "h", Modifiers::default());
+        rt.process_key(KeyCode::Char('c'), "c", Modifiers::default());
+        let out = rt.select_global_entry(0);
+        let committed = out.commit.expect("expected commit");
+        let n_chars = committed.chars().count();
+        for _ in 0..n_chars {
+            rt.test_key(KeyCode::Backspace, "\x08", Modifiers::default(), true);
+        }
+        rt.flush_feedback_commits(true);
+        assert!(
+            !rt.user_store.profile().code_prefs.contains_key(&format!("nihc\t{}", committed)),
+            "deleted commit must not pollute code_prefs"
+        );
+
+        // 2. Neighbor typo `nohx` -> Escape -> `nihc` -> logged as typo_neighbor_retype (never in code_prefs)
+        for ch in "nohx".chars() {
+            rt.process_key(KeyCode::Char(ch), &ch.to_string(), Modifiers::default());
+        }
+        rt.process_key(KeyCode::Escape, "", Modifiers::default());
+        for ch in "nihc".chars() {
+            rt.process_key(KeyCode::Char(ch), &ch.to_string(), Modifiers::default());
+        }
+        let out2 = rt.select_global_entry(0);
+        assert!(out2.commit.is_some());
+        rt.flush_feedback_commits(true);
+        assert!(!rt.user_store.profile().code_prefs.keys().any(|k| k.starts_with("nohx\t")));
+
+        // 3. Far-key recall slip `jpcu` -> Escape -> `jqco` -> NOT logged to hard_examples.jsonl
+        for ch in "jpcu".chars() {
+            rt.process_key(KeyCode::Char(ch), &ch.to_string(), Modifiers::default());
+        }
+        rt.process_key(KeyCode::Escape, "", Modifiers::default());
+        for ch in "jqco".chars() {
+            rt.process_key(KeyCode::Char(ch), &ch.to_string(), Modifiers::default());
+        }
+        let _ = rt.select_global_entry(0);
+
+        let jsonl_path = tmp_dir.join("data").join("hard_examples.jsonl");
+        let content = std::fs::read_to_string(&jsonl_path)
+            .expect("expected hard_examples.jsonl with nohx->nihc");
+        let recs: Vec<serde_json::Value> = content
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            recs.iter().any(|r| r["commit_source"] == "typo_neighbor_retype" && r["aborted_keys"] == "nohx"),
+            "expected typo_neighbor_retype for nohx->nihc, got {:?}",
+            recs
+        );
+        assert!(
+            !recs.iter().any(|r| r["aborted_keys"] == "jpcu"),
+            "far-key slip jpcu must not be recorded in hard_examples.jsonl, got {:?}",
+            recs
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

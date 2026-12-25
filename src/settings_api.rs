@@ -20,6 +20,35 @@ use crate::settings_html::{SETTINGS_CSS, SETTINGS_HTML, SETTINGS_JS};
 pub trait PlatformSettingsHooks: Send + Sync {
     fn toggle_soft_keyboard(&self) {}
 
+    fn open_skin_editor(&self) {}
+
+    fn render_skin_preview(
+        &self,
+        _skin_json: &str,
+        _skin_dir: Option<&std::path::Path>,
+        _surface: &str,
+        _dark: bool,
+    ) -> Result<Vec<u8>, String> {
+        Err("当前平台前端未提供皮肤实时预览渲染器".to_string())
+    }
+
+    fn import_skin_package(
+        &self,
+        _zskin_path: &str,
+        _skins_root: &std::path::Path,
+    ) -> Result<String, String> {
+        Err("当前平台前端未提供 .zskin 导入器".to_string())
+    }
+
+    fn export_skin_package(
+        &self,
+        _skin: &crate::skin::SkinPackage,
+        _skin_dir: Option<&std::path::Path>,
+        _out_path: &str,
+    ) -> Result<(), String> {
+        Err("当前平台前端未提供 .zskin 导出器".to_string())
+    }
+
     fn pick_file(
         &self,
         _title: &str,
@@ -88,7 +117,10 @@ fn handle_http(
         return;
     }
     let method = parts[0];
-    let path = parts[1].split('?').next().unwrap_or("/");
+    let (path, query) = match parts[1].split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (parts[1], ""),
+    };
 
     let mut content_len: usize = 0;
     loop {
@@ -107,9 +139,12 @@ fn handle_http(
         }
     }
 
-    let mut body = vec![0u8; content_len.min(4 * 1024 * 1024)];
+    let mut body = vec![0u8; content_len.min(16 * 1024 * 1024)];
     if !body.is_empty() {
         let _ = reader.read_exact(&mut body);
+    }
+    if crate::skin_api::try_handle_skin_route(&mut stream, method, path, query, &body, &engine, &hooks) {
+        return;
     }
     let body_str = String::from_utf8_lossy(&body);
 

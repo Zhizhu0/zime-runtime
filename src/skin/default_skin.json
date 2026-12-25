@@ -1,0 +1,425 @@
+{
+  "schema_version": 1,
+  "id": "zime-default-glass",
+  "name": "ZIME 现代毛玻璃",
+  "author": "ZIME",
+  "version": "1.0.0",
+  "description": "默认内置皮肤，1:1 还原 ZIME 原版现代蓝紫毛玻璃卡片风格，支持系统亮暗模式自动切换。",
+  "tags": ["默认", "现代", "毛玻璃", "亮暗双色"],
+  "tokens": {
+    "colors": {
+      "card_bg": "rgba(252, 253, 255, 0.97)",
+      "card_border": "rgba(15, 23, 42, 0.11)",
+      "shadow": "rgba(8, 12, 24, 0.065)",
+      "text_primary": "rgba(15, 23, 42, 0.95)",
+      "text_secondary": "rgba(30, 41, 59, 0.90)",
+      "text_muted": "rgba(100, 116, 139, 0.90)",
+      "divider": "rgba(15, 23, 42, 0.07)",
+      "accent": "#4F46E5",
+      "accent_soft": "rgba(99, 102, 241, 0.12)",
+      "accent_pill": "rgba(79, 70, 229, 0.94)",
+      "accent_pill_text": "#FFFFFF",
+      "accent_pill_idx": "rgba(224, 231, 255, 0.92)",
+      "accent_border": "rgba(99, 102, 241, 0.35)",
+      "accent_fg": "#4F46E5",
+      "hover_bg": "rgba(99, 102, 241, 0.10)",
+      "badge_bg": "rgba(99, 102, 241, 0.20)",
+      "badge_fg": "#4F46E5",
+      "warn_bg": "rgba(245, 158, 11, 0.22)",
+      "warn_fg": "#B45309",
+      "committed_fg": "#059669",
+      "ai_fg": "#4338CA",
+      "kb_canvas_bg": "rgba(235, 240, 248, 0.92)",
+      "kb_letter_bg": "rgba(255, 255, 255, 0.98)",
+      "kb_letter_fg": "rgba(15, 23, 42, 0.95)",
+      "kb_letter_border": "rgba(15, 23, 42, 0.10)",
+      "kb_func_bg": "rgba(226, 232, 240, 0.92)",
+      "kb_func_fg": "rgba(30, 41, 59, 0.92)",
+      "kb_sub_fg": "rgba(100, 116, 139, 0.85)",
+      "kb_hover_bg": "rgba(99, 102, 241, 0.14)",
+      "kb_pressed_bg": "rgba(79, 70, 229, 0.88)",
+      "kb_shadow": "rgba(15, 23, 42, 0.12)"
+    },
+    "fonts": {
+      "main": "Microsoft YaHei UI"
+    },
+    "numbers": {
+      "card_radius": 13,
+      "pill_radius": 8.5
+    }
+  },
+  "variants": {
+    "dark": {
+      "colors": {
+        "card_bg": "rgba(24, 28, 40, 0.96)",
+        "card_border": "rgba(255, 255, 255, 0.14)",
+        "shadow": "rgba(8, 12, 24, 0.095)",
+        "text_primary": "rgba(241, 245, 249, 0.96)",
+        "text_secondary": "rgba(226, 232, 240, 0.92)",
+        "text_muted": "rgba(148, 163, 184, 0.88)",
+        "divider": "rgba(255, 255, 255, 0.08)",
+        "accent": "#6366F1",
+        "accent_soft": "rgba(99, 102, 241, 0.24)",
+        "accent_pill": "rgba(79, 70, 229, 0.94)",
+        "accent_pill_text": "#FFFFFF",
+        "accent_pill_idx": "rgba(224, 231, 255, 0.92)",
+        "accent_border": "rgba(129, 140, 248, 0.45)",
+        "accent_fg": "#818CF8",
+        "hover_bg": "rgba(255, 255, 255, 0.09)",
+        "badge_bg": "rgba(99, 102, 241, 0.20)",
+        "badge_fg": "#A5B4FC",
+        "warn_bg": "rgba(245, 158, 11, 0.22)",
+        "warn_fg": "#FDE047",
+        "committed_fg": "#34D399",
+        "ai_fg": "#C7D2FE",
+        "kb_canvas_bg": "rgba(15, 19, 30, 0.88)",
+        "kb_letter_bg": "rgba(38, 44, 62, 0.96)",
+        "kb_letter_fg": "rgba(241, 245, 249, 0.96)",
+        "kb_letter_border": "rgba(255, 255, 255, 0.09)",
+        "kb_func_bg": "rgba(51, 59, 82, 0.92)",
+        "kb_func_fg": "rgba(226, 232, 240, 0.92)",
+        "kb_sub_fg": "rgba(148, 163, 184, 0.78)",
+        "kb_hover_bg": "rgba(99, 102, 241, 0.28)",
+        "kb_pressed_bg": "rgba(99, 102, 241, 0.92)",
+        "kb_shadow": "rgba(0, 0, 0, 0.30)"
+      }
+    }
+  },
+  "fonts": [],
+  "surfaces": {
+    "candidate": {
+      "enabled": true,
+      "window_padding": 14,
+      "min_width": 228,
+      "caret_offset": [0, 6],
+      "channel_colors": {
+        "shuangpin": "#6366F1",
+        "quanpin": "#0EA5E9",
+        "jianpin": "#14B8A6",
+        "number": "#F59E0B",
+        "english": "#10B981",
+        "symbol": "#EC4899",
+        "raw": "#94A3B8"
+      },
+      "root": {
+        "id": "cand-card",
+        "name": "候选主卡片",
+        "type": "column",
+        "layout": {
+          "padding": [10, 14, 10, 14],
+          "gap": 4,
+          "min_width": 228
+        },
+        "style": {
+          "background": "$colors.card_bg",
+          "border": { "width": 1, "color": "$colors.card_border" },
+          "radius": 13,
+          "shadows": [
+            { "x": 0, "y": 1.4, "blur": 10, "spread": 2.5, "color": "$colors.shadow", "layers": 4 }
+          ]
+        },
+        "children": [
+          {
+            "id": "cand-top-row",
+            "name": "顶部预编辑栏",
+            "type": "row",
+            "layout": { "height": 26, "gap": 6, "align": "center" },
+            "children": [
+              {
+                "id": "scheme-badge",
+                "name": "输入方案徽章",
+                "type": "scheme_badge",
+                "visible": "$state.active_scheme != ''",
+                "layout": { "height": 22, "padding": [0, 8, 0, 8], "min_width": 40 },
+                "style": { "background": "$colors.badge_bg", "radius": 7 },
+                "font": { "family": "$fonts.main", "size": 11, "weight": 700, "color": "$colors.badge_fg", "align": "center" }
+              },
+              {
+                "id": "single-char-badge",
+                "name": "单字过滤徽章",
+                "type": "single_char_badge",
+                "visible": "$state.single_char_only",
+                "layout": { "height": 22, "width": 40 },
+                "style": { "background": "$colors.warn_bg", "radius": 7 },
+                "font": { "family": "$fonts.main", "size": 11, "weight": 700, "color": "$colors.warn_fg", "align": "center" },
+                "props": { "text": "单字" }
+              },
+              {
+                "id": "committed-prefix",
+                "name": "已上屏前缀",
+                "type": "committed_prefix",
+                "visible": "$state.committed_prefix != ''",
+                "layout": { "height": 26 },
+                "font": { "family": "$fonts.main", "size": 14.5, "weight": 600, "color": "$colors.committed_fg", "enable_color_emoji": true }
+              },
+              {
+                "id": "preedit-raw",
+                "name": "拼音预编辑串",
+                "type": "preedit",
+                "layout": { "height": 26 },
+                "font": { "family": "$fonts.main", "size": 14.5, "weight": 600, "color": "$colors.text_secondary", "enable_color_emoji": true }
+              },
+              {
+                "id": "segment-bar",
+                "name": "通道着色分段",
+                "type": "segment_bar",
+                "layout": { "height": 26, "gap": 4 },
+                "font": { "family": "$fonts.main", "size": 14.5, "weight": 600, "enable_color_emoji": true },
+                "props": { "underline_height": 1.8 }
+              },
+              {
+                "id": "top-spacer",
+                "name": "弹性空白",
+                "type": "box",
+                "layout": { "flex": 1, "min_width": 8 }
+              },
+              {
+                "id": "ai-pill",
+                "name": "AI 建议胶囊",
+                "type": "ai_suggestion",
+                "visible": "$state.ai_suggestion != ''",
+                "layout": { "height": 22, "padding": [0, 9, 0, 9] },
+                "style": {
+                  "background": "$colors.accent_soft",
+                  "border": { "width": 1, "color": "$colors.accent_border" },
+                  "radius": 6
+                },
+                "font": { "family": "$fonts.main", "size": 11, "weight": 700, "color": "$colors.ai_fg", "align": "center" },
+                "props": { "text": "Tab ✦ {{state.ai_suggestion}}" }
+              },
+              {
+                "id": "page-controls",
+                "name": "翻页控件",
+                "type": "page_controls",
+                "visible": "$state.total_pages > 1",
+                "layout": { "height": 22, "width": 74 },
+                "font": { "family": "$fonts.main", "size": 12, "weight": 400, "color": "$colors.text_muted", "align": "center" }
+              }
+            ]
+          },
+          {
+            "id": "cand-divider",
+            "name": "分割线",
+            "type": "divider",
+            "layout": { "height": 1, "margin": [2, 0, 2, 0] },
+            "style": { "background": "$colors.divider" }
+          },
+          {
+            "id": "cand-list",
+            "name": "候选词列表",
+            "type": "candidate_list",
+            "layout": { "direction": "horizontal", "gap": 6, "height": 34 },
+            "props": {
+              "show_index": true,
+              "index_width": 22
+            },
+            "font": {
+              "family": "$fonts.main",
+              "size": 16,
+              "weight": 500,
+              "color": "$colors.text_primary",
+              "enable_color_emoji": true
+            },
+            "style": {
+              "radius": 8.5,
+              "color": "$colors.text_muted"
+            },
+            "states": {
+              "selected": {
+                "background": "$colors.accent_pill",
+                "color": "$colors.accent_pill_idx",
+                "radius": 8.5,
+                "font": { "color": "$colors.accent_pill_text" }
+              },
+              "hover": {
+                "background": "$colors.hover_bg",
+                "radius": 8.5
+              },
+              "action": {
+                "font": { "color": "$colors.accent_fg" }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "soft_keyboard": {
+      "enabled": true,
+      "window_padding": 16,
+      "width": 468,
+      "height": 316,
+      "keyboard_theme": {
+        "canvas_bg": "$colors.kb_canvas_bg",
+        "canvas_radius": 10,
+        "key_radius": 7,
+        "key_gap": 4,
+        "letter_bg": "$colors.kb_letter_bg",
+        "letter_fg": "$colors.kb_letter_fg",
+        "letter_border": "$colors.kb_letter_border",
+        "letter_border_width": 1,
+        "func_bg": "$colors.kb_func_bg",
+        "func_fg": "$colors.kb_func_fg",
+        "active_bg": "$colors.accent_pill",
+        "active_fg": "$colors.accent_pill_text",
+        "hover_bg": "$colors.kb_hover_bg",
+        "pressed_bg": "$colors.kb_pressed_bg",
+        "sub_fg": "$colors.kb_sub_fg",
+        "shadow_color": "$colors.kb_shadow",
+        "key_font": { "family": "$fonts.main", "size": 17.5, "weight": 600 },
+        "sub_font": { "family": "$fonts.main", "size": 9.5, "weight": 400 },
+        "action_font": { "family": "$fonts.main", "size": 13, "weight": 600 }
+      },
+      "root": {
+        "id": "kb-card",
+        "name": "软键盘主卡片",
+        "type": "column",
+        "layout": { "width": 468, "height": 316, "padding": [7, 10, 10, 10], "gap": 6 },
+        "style": {
+          "background": "$colors.card_bg",
+          "border": { "width": 1, "color": "$colors.card_border" },
+          "radius": 14,
+          "shadows": [
+            { "x": 0, "y": 2, "blur": 12, "spread": 2.5, "color": "$colors.shadow", "layers": 4 }
+          ]
+        },
+        "children": [
+          {
+            "id": "kb-header",
+            "name": "拖拽标题栏",
+            "type": "kb_header",
+            "layout": { "height": 28, "drag_window": true },
+            "font": { "family": "$fonts.main", "size": 12.5, "weight": 600, "color": "$colors.text_secondary" },
+            "style": { "background": "transparent" }
+          },
+          {
+            "id": "kb-cand-strip",
+            "name": "键盘候选条",
+            "type": "kb_candidate_strip",
+            "layout": { "height": 40 },
+            "style": {
+              "background": "$colors.kb_canvas_bg",
+              "radius": 9,
+              "border": { "width": 1, "color": "$colors.card_border" }
+            },
+            "font": { "family": "$fonts.main", "size": 15, "weight": 500, "color": "$colors.text_primary", "enable_color_emoji": true },
+            "states": {
+              "selected": {
+                "background": "$colors.accent_pill",
+                "font": { "color": "$colors.accent_pill_text" }
+              },
+              "hover": {
+                "background": "$colors.hover_bg"
+              }
+            }
+          },
+          {
+            "id": "kb-canvas",
+            "name": "空间按键画布",
+            "type": "kb_canvas",
+            "layout": { "height": 176 },
+            "style": { "background": "$colors.kb_canvas_bg", "radius": 10 }
+          },
+          {
+            "id": "kb-actions",
+            "name": "底部功能栏",
+            "type": "kb_action_bar",
+            "layout": { "height": 38, "gap": 6 },
+            "style": { "radius": 8 },
+            "font": { "family": "$fonts.main", "size": 13, "weight": 600, "color": "$colors.kb_func_fg" }
+          }
+        ]
+      }
+    },
+    "status_bar": {
+      "enabled": true,
+      "window_padding": 10,
+      "anchor": "bottom_right",
+      "root": {
+        "id": "status-pill",
+        "name": "浮动状态栏",
+        "type": "row",
+        "layout": { "height": 36, "padding": [4, 8, 4, 8], "gap": 4, "align": "center", "drag_window": true },
+        "style": {
+          "background": "$colors.card_bg",
+          "border": { "width": 1, "color": "$colors.card_border" },
+          "radius": 18,
+          "shadows": [
+            { "x": 0, "y": 1.5, "blur": 8, "spread": 2, "color": "$colors.shadow", "layers": 3 }
+          ]
+        },
+        "children": [
+          {
+            "id": "st-logo",
+            "name": "ZIME 徽标",
+            "type": "svg",
+            "layout": { "width": 22, "height": 22, "drag_window": true },
+            "props": {
+              "svg": "<svg viewBox='0 0 28 28' xmlns='http://www.w3.org/2000/svg'><rect x='1' y='1' width='26' height='26' rx='8' fill='{{accent}}'/><path d='M7 8.5h14L8.5 19.5h13' stroke='#FFFFFF' stroke-width='2.9' stroke-linecap='round' stroke-linejoin='round' fill='none'/></svg>",
+              "svg_vars": { "accent": "$colors.accent" }
+            }
+          },
+          {
+            "id": "st-lang",
+            "name": "中英切换",
+            "type": "status_toggle",
+            "layout": { "width": 28, "height": 26 },
+            "style": { "radius": 8, "background": "$colors.accent_soft" },
+            "font": { "family": "$fonts.main", "size": 12.5, "weight": 700, "color": "$colors.accent_fg", "align": "center" },
+            "props": { "action": "toggle_input_mode", "label_on": "中", "label_off": "英" },
+            "states": { "hover": { "background": "$colors.hover_bg" } }
+          },
+          {
+            "id": "st-punct",
+            "name": "标点切换",
+            "type": "status_toggle",
+            "layout": { "width": 28, "height": 26 },
+            "style": { "radius": 8 },
+            "font": { "family": "$fonts.main", "size": 13, "weight": 600, "color": "$colors.text_secondary", "align": "center" },
+            "props": { "action": "toggle_punctuation", "label_on": "。,", "label_off": ".," },
+            "states": { "hover": { "background": "$colors.hover_bg" } }
+          },
+          {
+            "id": "st-script",
+            "name": "繁简切换",
+            "type": "status_toggle",
+            "layout": { "width": 28, "height": 26 },
+            "style": { "radius": 8 },
+            "font": { "family": "$fonts.main", "size": 12.5, "weight": 600, "color": "$colors.text_secondary", "align": "center" },
+            "props": { "action": "toggle_script", "label_on": "繁", "label_off": "简" },
+            "states": { "hover": { "background": "$colors.hover_bg" } }
+          },
+          {
+            "id": "st-div",
+            "name": "分隔线",
+            "type": "divider",
+            "layout": { "width": 1, "height": 16, "margin": [0, 2, 0, 2] },
+            "style": { "background": "$colors.divider" }
+          },
+          {
+            "id": "st-kb",
+            "name": "软键盘按钮",
+            "type": "button",
+            "layout": { "width": 26, "height": 26 },
+            "style": { "radius": 8 },
+            "font": { "family": "$fonts.main", "size": 13, "weight": 500, "color": "$colors.text_muted", "align": "center" },
+            "props": { "action": "toggle_soft_keyboard", "text": "⌨" },
+            "states": { "hover": { "background": "$colors.hover_bg" } }
+          },
+          {
+            "id": "st-settings",
+            "name": "设置按钮",
+            "type": "button",
+            "layout": { "width": 26, "height": 26 },
+            "style": { "radius": 8 },
+            "font": { "family": "$fonts.main", "size": 13, "weight": 500, "color": "$colors.text_muted", "align": "center" },
+            "props": { "action": "open_settings", "text": "⚙" },
+            "states": { "hover": { "background": "$colors.hover_bg" } }
+          }
+        ]
+      }
+    },
+    "toast": { "enabled": false },
+    "panel": { "enabled": false }
+  },
+  "widgets": {}
+}
