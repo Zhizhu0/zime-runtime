@@ -22,6 +22,8 @@ pub enum BusEvent {
     DownloadProgress,
     /// Typing character stats or Phase 3 AI inference latency updated (real-time lightweight SSE push).
     LiveStatsUpdated,
+    /// Skin list, metadata, assets, or skin settings changed (e.g. from Skin Editor save & apply).
+    SkinChanged,
 }
 
 const SUBSCRIBER_QUEUE_CAP: usize = 256;

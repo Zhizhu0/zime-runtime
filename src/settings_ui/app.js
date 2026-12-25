@@ -589,6 +589,7 @@ function applyServerConfigPush(data, isBootReady) {
     renderAll();
     if (isBootReady || wasLoading) {
       loadUserWords();
+      if (ACTIVE_TAB === 'skins') loadSkinsTab();
       if (CATALOG && CATALOG.manifest_exists) checkCloudUpdatesSilent();
     }
   } else {
@@ -670,6 +671,27 @@ function connectEventStream() {
   es.addEventListener('live_stats', e => {
     try { applyLiveStatsPush(JSON.parse(e.data)); } catch (_) {}
   });
+  es.addEventListener('skin_changed', e => {
+    try { applySkinChangedPush(JSON.parse(e.data)); } catch (_) {}
+  });
+}
+
+function applySkinChangedPush(data) {
+  if (!data || !data.ok) return;
+  if (CFG && data.settings) {
+    CFG.skin = data.settings;
+    if (SAVED_CFG_SNAPSHOT) {
+      try {
+        const snap = JSON.parse(SAVED_CFG_SNAPSHOT);
+        snap.skin = data.settings;
+        SAVED_CFG_SNAPSHOT = canonicalJson(snap);
+      } catch (_) {}
+    }
+  }
+  renderSkinsFromData(data);
+  if (ACTIVE_TAB === 'resources' && ACTIVE_RES_SUB === 'skins') {
+    loadCloudSkins();
+  }
 }
 
 function applyLiveStatsPush(data) {
@@ -3758,41 +3780,38 @@ function goToResourceSkins() {
   setResourceSubTab('skins');
 }
 
-async function loadSkinsTab() {
+function renderSkinsFromData(data) {
   const grid = document.getElementById('installedSkinsGrid');
-  try {
-    const resp = await fetch('/api/skin/list');
-    const data = await resp.json();
-    if (!data.ok) {
-      if (grid) grid.innerHTML = `<div class="card-sub">读取失败: ${escHtml(data.error || '未知错误')}</div>`;
-      return;
-    }
-    const st = data.settings || {};
-    const modeEl = document.getElementById('skinThemeMode');
-    const sbEl = document.getElementById('skinStatusBarToggle');
-    const fpsEl = document.getElementById('skinMaxFps');
-    if (modeEl) modeEl.value = st.theme_mode || 'system';
-    if (sbEl) sbEl.checked = !!st.status_bar_enabled;
-    if (fpsEl) fpsEl.value = String(st.max_animation_fps || 30);
+  if (!data || !data.ok) {
+    if (grid) grid.innerHTML = `<div class="card-sub">读取失败: ${escHtml((data && data.error) || '未知错误')}</div>`;
+    return;
+  }
+  const st = data.settings || {};
+  const modeEl = document.getElementById('skinThemeMode');
+  const sbEl = document.getElementById('skinStatusBarToggle');
+  const fpsEl = document.getElementById('skinMaxFps');
+  if (modeEl) modeEl.value = st.theme_mode || 'system';
+  if (sbEl) sbEl.checked = !!st.status_bar_enabled;
+  if (fpsEl) fpsEl.value = String(st.max_animation_fps || 30);
 
-    if (!grid) return;
-    grid.innerHTML = '';
-    const skins = data.skins || [];
-    if (!skins.length) {
-      grid.innerHTML = '<div class="card-sub">暂无本地皮肤</div>';
-      return;
-    }
-    const activeId = st.active_skin_id || 'zime-default-glass';
-    for (const s of skins) {
-      const isAct = s.id === activeId;
-      const card = document.createElement('div');
-      card.style.cssText = `border:1.5px solid ${isAct ? 'var(--accent)' : 'var(--border)'};border-radius:14px;padding:14px;background:var(--surface-subtle);display:flex;flex-direction:column;gap:9px;transition:border-color .15s`;
-      const badges = [
-        s.builtin ? '内置' : '已安装',
-        s.has_dark_variant ? '双色' : '',
-        s.has_animation ? '动效' : '',
-      ].filter(Boolean).map(b => `<span style="font-size:10px;padding:2px 7px;border-radius:999px;background:var(--accent-soft);color:var(--accent);font-weight:600">${b}</span>`).join(' ');
-      card.innerHTML = `
+  if (!grid) return;
+  grid.innerHTML = '';
+  const skins = data.skins || [];
+  if (!skins.length) {
+    grid.innerHTML = '<div class="card-sub">暂无本地皮肤</div>';
+    return;
+  }
+  const activeId = st.active_skin_id || 'zime-default-glass';
+  for (const s of skins) {
+    const isAct = s.id === activeId;
+    const card = document.createElement('div');
+    card.style.cssText = `border:1.5px solid ${isAct ? 'var(--accent)' : 'var(--border)'};border-radius:14px;padding:14px;background:var(--surface-subtle);display:flex;flex-direction:column;gap:9px;transition:border-color .15s`;
+    const badges = [
+      s.builtin ? '内置' : '已安装',
+      s.has_dark_variant ? '双色' : '',
+      s.has_animation ? '动效' : '',
+    ].filter(Boolean).map(b => `<span style="font-size:10px;padding:2px 7px;border-radius:999px;background:var(--accent-soft);color:var(--accent);font-weight:600">${b}</span>`).join(' ');
+    card.innerHTML = `
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
           <div style="font-weight:700;font-size:13.5px">${escHtml(s.name || s.id)}</div>
           <div style="display:flex;gap:4px;flex-wrap:wrap">${badges}</div>
@@ -3804,8 +3823,16 @@ async function loadSkinsTab() {
           ${s.builtin ? '' : `<button class="btn btn-sm btn-danger" onclick="deleteSkin('${escAttr(s.id)}')">删除</button>`}
         </div>
       `;
-      grid.appendChild(card);
-    }
+    grid.appendChild(card);
+  }
+}
+
+async function loadSkinsTab() {
+  const grid = document.getElementById('installedSkinsGrid');
+  try {
+    const resp = await fetch('/api/skin/list');
+    const data = await resp.json();
+    renderSkinsFromData(data);
   } catch (e) {
     if (grid) grid.innerHTML = `<div class="card-sub">加载皮肤失败: ${escHtml(String(e))}</div>`;
   }
@@ -3858,8 +3885,14 @@ async function importLocalZskin() {
   }
 }
 
-function openSkinEditorWindow() {
-  fetch('/api/skin/open_editor', { method: 'POST' });
+function openSkinEditorWindow(skinId) {
+  const id = typeof skinId === 'string' ? skinId.trim() : '';
+  const body = id ? JSON.stringify({ id }) : '{}';
+  fetch('/api/skin/open_editor', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body,
+  });
 }
 
 async function loadCloudSkins() {

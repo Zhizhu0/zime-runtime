@@ -532,7 +532,7 @@ impl ZimeRuntime {
     ) -> Result<(), String> {
         self.config.skin = skin;
         let _ = self.config.save_to_file(&self.config_path);
-        events::publish(BusEvent::ConfigChanged);
+        events::publish(BusEvent::SkinChanged);
         if let Some(cb) = &self.event_notifier {
             cb(RuntimeEvent::ConfigChanged);
         }
@@ -540,7 +540,7 @@ impl ZimeRuntime {
     }
 
     pub fn notify_skin_updated(&self) {
-        events::publish(BusEvent::ConfigChanged);
+        events::publish(BusEvent::SkinChanged);
         if let Some(cb) = &self.event_notifier {
             cb(RuntimeEvent::ConfigChanged);
         }

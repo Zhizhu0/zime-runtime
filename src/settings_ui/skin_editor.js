@@ -127,10 +127,16 @@
     if (!res.ok) return toast('加载皮肤列表失败', true);
     state.skins = res.skins || [];
     state.widgets = res.widgets || [];
+    const params = new URLSearchParams(window.location.search);
+    const requestedId = (params.get('id') || '').trim();
     const activeId = res.settings?.active_skin_id || 'zime-default-glass';
-    populateSkinSelect(activeId);
+    const targetId =
+      requestedId && state.skins.some(s => s.id === requestedId)
+        ? requestedId
+        : activeId;
+    populateSkinSelect(targetId);
     renderWidgetList();
-    await loadSkin(activeId);
+    await loadSkin(targetId);
   }
 
   function populateSkinSelect(selectedId) {

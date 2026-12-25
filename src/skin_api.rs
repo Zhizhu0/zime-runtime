@@ -2,7 +2,6 @@ use std::io::Write;
 use std::net::TcpStream;
 use std::sync::Arc;
 
-use crate::events::{self, BusEvent};
 use crate::runtime::SharedRuntime;
 use crate::settings_api::PlatformSettingsHooks;
 use crate::skin::{SkinPackage, SkinSettings, WidgetPackage};
@@ -10,6 +9,22 @@ use crate::skin::{SkinPackage, SkinSettings, WidgetPackage};
 pub const SKIN_EDITOR_HTML: &str = include_str!("settings_ui/skin_editor.html");
 pub const SKIN_EDITOR_CSS: &str = include_str!("settings_ui/skin_editor.css");
 pub const SKIN_EDITOR_JS: &str = include_str!("settings_ui/skin_editor.js");
+
+/// Build the shared JSON payload for `GET /api/skin/list` and SSE `skin_changed` pushes.
+pub fn skin_list_snapshot(engine: &SharedRuntime) -> serde_json::Value {
+    if let Ok(rt) = engine.lock() {
+        let mgr = rt.skin_manager();
+        let settings = rt.skin_settings();
+        serde_json::json!({
+            "ok": true,
+            "settings": settings,
+            "skins": mgr.list_skins(),
+            "widgets": mgr.list_widgets(),
+        })
+    } else {
+        serde_json::json!({ "ok": false, "error": "engine lock failed" })
+    }
+}
 
 /// Handle `/skin-editor*` and `/api/skin/*` HTTP routes.
 /// Returns `true` if the request was handled.
@@ -38,18 +53,7 @@ pub fn try_handle_skin_route(
             true
         }
         ("GET", "/api/skin/list") => {
-            let payload = if let Ok(rt) = engine.lock() {
-                let mgr = rt.skin_manager();
-                let settings = rt.skin_settings();
-                serde_json::json!({
-                    "ok": true,
-                    "settings": settings,
-                    "skins": mgr.list_skins(),
-                    "widgets": mgr.list_widgets(),
-                })
-            } else {
-                serde_json::json!({ "ok": false, "error": "engine lock failed" })
-            };
+            let payload = skin_list_snapshot(engine);
             write_json(stream, "200 OK", &payload);
             true
         }
@@ -88,13 +92,13 @@ pub fn try_handle_skin_route(
             let res = parsed
                 .map_err(|e| format!("JSON 解析失败: {}", e))
                 .and_then(|val| {
+                    let activate = val
+                        .get("activate")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false);
                     let skin_val = val.get("skin").cloned().unwrap_or(val);
                     let pkg: SkinPackage = serde_json::from_value(skin_val)
                         .map_err(|e| format!("皮肤结构无效: {}", e))?;
-                    let activate = serde_json::from_str::<serde_json::Value>(&body_str())
-                        .ok()
-                        .and_then(|v| v.get("activate").and_then(|b| b.as_bool()))
-                        .unwrap_or(false);
                     let mut rt = engine.lock().map_err(|_| "lock failed".to_string())?;
                     let mgr = rt.skin_manager();
                     let (_dir, report) = mgr.save_skin(&pkg)?;
@@ -150,7 +154,7 @@ pub fn try_handle_skin_route(
                 .map_err(|_| "lock failed".to_string())
                 .and_then(|rt| {
                     let pkg = rt.skin_manager().duplicate_skin(src, new_id, new_name)?;
-                    events::publish(BusEvent::ConfigChanged);
+                    rt.notify_skin_updated();
                     Ok(pkg)
                 });
             match res {
@@ -262,6 +266,7 @@ pub fn try_handle_skin_route(
                 .and_then(|w| {
                     let rt = engine.lock().map_err(|_| "lock failed".to_string())?;
                     rt.skin_manager().save_widget(&w)?;
+                    rt.notify_skin_updated();
                     Ok(w)
                 });
             match res {
@@ -337,7 +342,13 @@ pub fn try_handle_skin_route(
             true
         }
         ("POST", "/api/skin/open_editor") => {
-            hooks.open_skin_editor();
+            let parsed: serde_json::Value = serde_json::from_str(&body_str()).unwrap_or_default();
+            let skin_id = parsed
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            hooks.open_skin_editor(skin_id);
             write_json(stream, "200 OK", &serde_json::json!({ "ok": true }));
             true
         }
@@ -397,6 +408,19 @@ pub fn query_param(query: &str, key: &str) -> Option<String> {
     None
 }
 
+pub fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{:02X}", b);
+        }
+    }
+    out
+}
+
 fn url_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -442,4 +466,103 @@ fn write_resp(stream: &mut TcpStream, status: &str, content_type: &str, body: &[
     let _ = stream.write_all(header.as_bytes());
     let _ = stream.write_all(body);
     let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_url_encode_decode_roundtrip() {
+        for raw in ["shorekeeper-01", "zime-default-glass", "我的 皮肤&1=2"] {
+            let enc = url_encode(raw);
+            let q = format!("id={}", enc);
+            assert_eq!(query_param(&q, "id").as_deref(), Some(raw));
+        }
+    }
+
+    #[test]
+    fn test_skin_changed_sse_push_updates_settings_snapshot() {
+        use crate::config::RuntimeConfig;
+        use crate::runtime::ZimeRuntime;
+        use crate::settings_api::{handle_http, NoopSettingsHooks};
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+        use std::time::Duration;
+        use zime_core::{Lexicon, TrigramLM, ZimeEngine};
+
+        let lex = Lexicon::from_dict_strs(&[("中\tzhong\t10000\n", false)], &[], 3000);
+        let cfg = RuntimeConfig::default();
+        let eng = ZimeEngine::new(cfg.engine.clone(), lex, TrigramLM::new(), None);
+        let tmp = std::env::temp_dir().join(format!("zime_skin_sse_test_{}", std::process::id()));
+        let rt = ZimeRuntime::from_in_memory(tmp, cfg, eng);
+        let shared: SharedRuntime = Arc::new(Mutex::new(rt));
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        let eng_srv = shared.clone();
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                handle_http(stream, eng_srv, Arc::new(NoopSettingsHooks));
+            }
+        });
+
+        let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect sse");
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        client
+            .write_all(b"GET /api/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        client.flush().unwrap();
+
+        let mut reader = BufReader::new(client);
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+        // Drain initial `input_state` event
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line == "\n" || line == "\r\n" {
+                break;
+            }
+        }
+
+        {
+            let mut rt = shared.lock().unwrap();
+            let mut st = rt.skin_settings();
+            st.active_skin_id = "custom-live-skin".to_string();
+            rt.update_skin_settings(st).unwrap();
+        }
+
+        let mut event_name = String::new();
+        let mut data_line = String::new();
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if let Some(ev) = line.strip_prefix("event: ") {
+                event_name = ev.trim().to_string();
+            } else if let Some(d) = line.strip_prefix("data: ") {
+                data_line = d.trim().to_string();
+            } else if line == "\n" || line == "\r\n" {
+                if event_name == "skin_changed" {
+                    break;
+                }
+                event_name.clear();
+                data_line.clear();
+            }
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&data_line).unwrap();
+        assert_eq!(parsed["ok"], serde_json::json!(true));
+        assert_eq!(
+            parsed["settings"]["active_skin_id"],
+            serde_json::json!("custom-live-skin")
+        );
+    }
 }

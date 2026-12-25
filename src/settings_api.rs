@@ -20,7 +20,7 @@ use crate::settings_html::{SETTINGS_CSS, SETTINGS_HTML, SETTINGS_JS};
 pub trait PlatformSettingsHooks: Send + Sync {
     fn toggle_soft_keyboard(&self) {}
 
-    fn open_skin_editor(&self) {}
+    fn open_skin_editor(&self, _skin_id: Option<&str>) {}
 
     fn render_skin_preview(
         &self,
@@ -97,7 +97,7 @@ pub fn start_settings_http_server(
     Ok(port)
 }
 
-fn handle_http(
+pub(crate) fn handle_http(
     mut stream: TcpStream,
     engine: SharedRuntime,
     hooks: Arc<dyn PlatformSettingsHooks>,
@@ -1466,6 +1466,7 @@ fn handle_sse_stream(mut stream: TcpStream, engine: SharedRuntime) {
                 let mut need_boot = false;
                 let mut need_progress = false;
                 let mut need_live_stats = false;
+                let mut need_skin = false;
                 let mut logs_cleared = false;
                 let mut log_lines: Vec<String> = Vec::new();
 
@@ -1480,6 +1481,7 @@ fn handle_sse_stream(mut stream: TcpStream, engine: SharedRuntime) {
                     }
                     BusEvent::DownloadProgress => need_progress = true,
                     BusEvent::LiveStatsUpdated => need_live_stats = true,
+                    BusEvent::SkinChanged => need_skin = true,
                 };
                 absorb(first_ev);
                 while let Ok(more) = sub.try_recv() {
@@ -1582,6 +1584,12 @@ fn handle_sse_stream(mut stream: TcpStream, engine: SharedRuntime) {
                 if need_progress {
                     let payload = packs::download_progress_snapshot();
                     if !write_sse_event(&mut stream, "download_progress", &payload) {
+                        break;
+                    }
+                }
+                if need_skin {
+                    let payload = crate::skin_api::skin_list_snapshot(&engine);
+                    if !write_sse_event(&mut stream, "skin_changed", &payload) {
                         break;
                     }
                 }
