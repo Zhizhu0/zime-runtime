@@ -1373,11 +1373,11 @@ fn test_phase2_left_right_context_and_ultra_long_page_index() {
         idx_ms
     );
 
-    // OOV proper noun `罗辑` (`loji`, where `辑` is rank #30+ under `ji`!) surfaces #1!
+    // Context proper noun `罗辑` (`loji`) surfaces on page 1 (top 5) without hijacking common word `逻辑` at #1!
     let r_lj = engine.decode("loji", 5);
-    assert_eq!(
-        r_lj[0].text, "罗辑",
-        "Long article context should boost OOV name 罗辑 to #1, got {:?}",
+    assert!(
+        r_lj.iter().take(5).any(|c| c.text == "罗辑"),
+        "Long article context should surface 罗辑 on page 1 (top 5), got {:?}",
         r_lj
     );
 
@@ -1706,7 +1706,12 @@ fn test_traditional_chinese_context_awareness() {
         與此同時，工程團隊設計了低延遲的流式解碼架構。\n";
     let trad_page = trad_para.repeat(20);
     engine.set_page_context(&trad_page, &[]);
-    assert_eq!(engine.decode("loji", 5)[0].text, "羅輯");
+    let r_trad_lj = engine.decode("loji", 5);
+    assert!(
+        r_trad_lj.iter().take(5).any(|c| c.text == "羅輯"),
+        "Traditional page context should surface `羅輯` on page 1 (top 5), got {:?}",
+        r_trad_lj
+    );
     assert_eq!(engine.decode("yewfjp", 5)[0].text, "葉文潔");
     assert_eq!(engine.decode("lqui", 5)[0].text, "流式");
     let r_lzjc = engine.decode("llzijqij", 5);

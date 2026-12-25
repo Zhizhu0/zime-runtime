@@ -3058,6 +3058,9 @@ impl ZimeRuntime {
             .effective_profile_path()
             .map(|s| s.to_string());
         if prev_profile_raw != next_profile_raw {
+            self.feedback.clear_all();
+            self.pending_hard_snapshot = None;
+            self.rolling_left.clear();
             if let Some(raw) = &next_profile_raw {
                 let target = AssetLoader::resolve_path(&self.app_root, raw);
                 let _ = self.user_store.switch_profile(
@@ -3584,6 +3587,9 @@ impl ZimeRuntime {
         } else {
             self.config.engine.dict_packs.packs.push(entry);
         }
+        self.feedback.clear_all();
+        self.pending_hard_snapshot = None;
+        self.rolling_left.clear();
         self.engine = Arc::new(self.engine.with_config(self.config.engine.clone()));
         self.persist_current_config();
         if self.comp.is_active() {
@@ -3789,6 +3795,9 @@ impl ZimeRuntime {
             self.config.engine.user_model.profile_path = clean_str.clone();
             Some(clean_str)
         };
+        self.feedback.clear_all();
+        self.pending_hard_snapshot = None;
+        self.rolling_left.clear();
         self.engine = Arc::new(self.engine.with_config(self.config.engine.clone()));
         self.persist_current_config();
         if self.comp.is_active() {

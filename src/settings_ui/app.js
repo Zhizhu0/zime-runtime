@@ -18,6 +18,17 @@ let ACTIVE_SMART_SUB = 'ai';
 let ACTIVE_CTX_SUB = 'ctx';
 let ACTIVE_DL_FILTER = 'all';
 
+const UI_STATE_KEY = 'zime_settings_ui_state_v1';
+const VALID_RES_SUBS = ['core', 'models', 'schemes', 'domains', 'games', 'skins', 'mounted'];
+const VALID_KB_SUBS = ['sp', 'num', 'sym'];
+const VALID_SMART_SUBS = ['ai', 'typo', 'user'];
+const VALID_CTX_SUBS = ['ctx', 'spatial'];
+const VALID_DL_FILTERS = ['all', 'active', 'done', 'error'];
+let UI_SCROLL_BY_TAB = {};
+let UI_SCROLL_SAVE_TIMER = null;
+let UI_RESTORE_ACTIVE = false;
+let UI_RESTORE_TIMERS = [];
+
 let selectedSpKey = null;
 let SAVED_CFG_SNAPSHOT = '';
 let INITIAL_UI_HASH = '';
@@ -198,7 +209,110 @@ function toast(msg, isErr = false) {
 // ============================================================================
 // Navigation & Sub-tabs
 // ============================================================================
-function switchTab(tab) {
+function loadUiState() {
+  try {
+    const raw = localStorage.getItem(UI_STATE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    return parsed;
+  } catch (_) {
+    return null;
+  }
+}
+
+function saveUiState() {
+  try {
+    const scroller = document.getElementById('mainScroll');
+    if (scroller && !UI_RESTORE_ACTIVE) {
+      UI_SCROLL_BY_TAB[ACTIVE_TAB] = Math.max(0, Math.round(scroller.scrollTop || 0));
+    }
+    const payload = {
+      tab: ACTIVE_TAB,
+      resSub: ACTIVE_RES_SUB,
+      kbSub: ACTIVE_KB_SUB,
+      smartSub: ACTIVE_SMART_SUB,
+      ctxSub: ACTIVE_CTX_SUB,
+      dlFilter: ACTIVE_DL_FILTER,
+      scrollByTab: UI_SCROLL_BY_TAB,
+    };
+    localStorage.setItem(UI_STATE_KEY, JSON.stringify(payload));
+  } catch (_) {}
+}
+
+function cancelPendingScrollRestore() {
+  if (!UI_RESTORE_ACTIVE && UI_RESTORE_TIMERS.length === 0) return;
+  UI_RESTORE_ACTIVE = false;
+  for (const tid of UI_RESTORE_TIMERS) clearTimeout(tid);
+  UI_RESTORE_TIMERS = [];
+}
+
+function scheduleScrollRestore(targetTop) {
+  cancelPendingScrollRestore();
+  const top = Math.max(0, Number(targetTop) || 0);
+  if (top <= 0) return;
+  const scroller = document.getElementById('mainScroll');
+  if (!scroller) return;
+
+  UI_RESTORE_ACTIVE = true;
+  const apply = () => {
+    if (!UI_RESTORE_ACTIVE) return;
+    const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    scroller.scrollTop = Math.min(top, maxTop);
+  };
+
+  requestAnimationFrame(() => {
+    apply();
+    requestAnimationFrame(apply);
+  });
+  // Re-apply briefly after async tab content (skins, logs, user words, downloads) expands height
+  for (const delay of [120, 320, 650]) {
+    UI_RESTORE_TIMERS.push(setTimeout(() => {
+      apply();
+      if (delay === 650) {
+        UI_RESTORE_ACTIVE = false;
+        UI_RESTORE_TIMERS = [];
+      }
+    }, delay));
+  }
+}
+
+function restoreUiState() {
+  const saved = loadUiState();
+  if (!saved) return;
+
+  if (saved.scrollByTab && typeof saved.scrollByTab === 'object') {
+    UI_SCROLL_BY_TAB = {};
+    for (const [k, v] of Object.entries(saved.scrollByTab)) {
+      if (Object.prototype.hasOwnProperty.call(TAB_TITLES, k) && Number.isFinite(Number(v))) {
+        UI_SCROLL_BY_TAB[k] = Math.max(0, Math.round(Number(v)));
+      }
+    }
+  }
+
+  // Restore sub-tabs before switching main tab so lazy loaders read the restored sub-tab
+  if (VALID_RES_SUBS.includes(saved.resSub)) setResourceSubTab(saved.resSub, { skipSave: true });
+  if (VALID_KB_SUBS.includes(saved.kbSub)) setKeyboardSubTab(saved.kbSub, { skipSave: true });
+  if (VALID_SMART_SUBS.includes(saved.smartSub)) setSmartSubTab(saved.smartSub, { skipSave: true });
+  if (VALID_CTX_SUBS.includes(saved.ctxSub)) setContextSubTab(saved.ctxSub, { skipSave: true });
+  if (VALID_DL_FILTERS.includes(saved.dlFilter)) setDownloadFilter(saved.dlFilter, { skipSave: true });
+
+  const targetTab = (saved.tab && Object.prototype.hasOwnProperty.call(TAB_TITLES, saved.tab))
+    ? saved.tab
+    : 'home';
+  const savedTop = UI_SCROLL_BY_TAB[targetTab] || 0;
+  switchTab(targetTab, { preserveScroll: true, skipSave: true });
+  scheduleScrollRestore(savedTop);
+}
+
+function switchTab(tab, opts = {}) {
+  if (!Object.prototype.hasOwnProperty.call(TAB_TITLES, tab)) return;
+  const scroller = document.getElementById('mainScroll');
+  if (!opts.preserveScroll) {
+    cancelPendingScrollRestore();
+    if (scroller) UI_SCROLL_BY_TAB[ACTIVE_TAB] = Math.max(0, Math.round(scroller.scrollTop || 0));
+  }
+
   ACTIVE_TAB = tab;
   document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
   document.querySelectorAll('.section').forEach(s => s.classList.remove('active'));
@@ -207,8 +321,7 @@ function switchTab(tab) {
   const titleEl = document.getElementById('pageTitle');
   if (titleEl) titleEl.textContent = TAB_TITLES[tab] || tab;
 
-  const scroller = document.getElementById('mainScroll');
-  if (scroller) scroller.scrollTop = 0;
+  if (!opts.preserveScroll && scroller) scroller.scrollTop = 0;
 
   if (tab === 'system') refreshRawJson();
   if (tab === 'smart') { loadUserWords(); refreshPhase3Ai(); }
@@ -219,56 +332,81 @@ function switchTab(tab) {
     renderDownloadManager();
   }
   renderFloatingDownloadDock();
+  if (!opts.skipSave) saveUiState();
 }
 
-function setResourceSubTab(sub) {
+function setResourceSubTab(sub, opts = {}) {
   ACTIVE_RES_SUB = sub;
   document.querySelectorAll('#packsSubTabs .seg-tab').forEach(b => b.classList.toggle('active', b.dataset.sub === sub));
-  for (const k of ['core', 'models', 'schemes', 'domains', 'games', 'skins', 'mounted']) {
+  for (const k of VALID_RES_SUBS) {
     const el = document.getElementById('packsPanel-' + k);
     if (el) el.style.display = (k === sub) ? 'flex' : 'none';
   }
   if (sub === 'skins') loadCloudSkins();
+  if (!opts.skipSave) saveUiState();
 }
 
-function setKeyboardSubTab(sub) {
+function setKeyboardSubTab(sub, opts = {}) {
   ACTIVE_KB_SUB = sub;
   document.querySelectorAll('#keyboardSubTabs .seg-tab').forEach(b => b.classList.toggle('active', b.dataset.sub === sub));
-  for (const k of ['sp', 'num', 'sym']) {
+  for (const k of VALID_KB_SUBS) {
     const el = document.getElementById('kbPanel-' + k);
     if (el) el.style.display = (k === sub) ? 'flex' : 'none';
   }
+  if (!opts.skipSave) saveUiState();
 }
 
-function setSmartSubTab(sub) {
+function setSmartSubTab(sub, opts = {}) {
   ACTIVE_SMART_SUB = sub;
   document.querySelectorAll('#smartSubTabs .seg-tab').forEach(b => b.classList.toggle('active', b.dataset.sub === sub));
-  for (const k of ['ai', 'typo', 'user']) {
+  for (const k of VALID_SMART_SUBS) {
     const el = document.getElementById('smartPanel-' + k);
     if (el) el.style.display = (k === sub) ? 'flex' : 'none';
   }
   if (sub === 'user') loadUserWords();
   if (sub === 'ai') refreshPhase3Ai();
+  if (!opts.skipSave) saveUiState();
 }
 
-function setContextSubTab(sub) {
+function setContextSubTab(sub, opts = {}) {
   ACTIVE_CTX_SUB = sub;
   document.querySelectorAll('#contextSubTabs .seg-tab').forEach(b => b.classList.toggle('active', b.dataset.sub === sub));
-  for (const k of ['ctx', 'spatial']) {
+  for (const k of VALID_CTX_SUBS) {
     const el = document.getElementById('ctxPanel-' + k);
     if (el) el.style.display = (k === sub) ? 'flex' : 'none';
   }
   if (sub === 'ctx') refreshLogs();
+  if (!opts.skipSave) saveUiState();
 }
 
-function setDownloadFilter(filter) {
+function setDownloadFilter(filter, opts = {}) {
   ACTIVE_DL_FILTER = filter;
   document.querySelectorAll('#dlFilterTabs .seg-tab').forEach(b => b.classList.toggle('active', b.dataset.filter === filter));
   renderDownloadManager();
+  if (!opts.skipSave) saveUiState();
 }
 
 document.querySelectorAll('.nav-btn').forEach(btn => {
   btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+});
+
+const _mainScrollerEl = document.getElementById('mainScroll');
+if (_mainScrollerEl) {
+  for (const evt of ['wheel', 'pointerdown', 'touchstart', 'keydown']) {
+    _mainScrollerEl.addEventListener(evt, cancelPendingScrollRestore, { passive: true });
+  }
+  _mainScrollerEl.addEventListener('scroll', () => {
+    if (UI_RESTORE_ACTIVE) return;
+    if (UI_SCROLL_SAVE_TIMER) clearTimeout(UI_SCROLL_SAVE_TIMER);
+    UI_SCROLL_SAVE_TIMER = setTimeout(() => {
+      UI_SCROLL_SAVE_TIMER = null;
+      saveUiState();
+    }, 150);
+  }, { passive: true });
+}
+window.addEventListener('beforeunload', () => saveUiState());
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') saveUiState();
 });
 
 // ============================================================================
@@ -565,6 +703,7 @@ async function init() {
 
   connectEventStream();
   renderAll();
+  restoreUiState();
   loadUserWords();
   refreshPhase3Ai();
   fetchDownloadSnapshot();

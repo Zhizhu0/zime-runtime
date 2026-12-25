@@ -294,6 +294,13 @@ impl CommitFeedbackTracker {
         self.peak_comp_snap = None;
     }
 
+    /// Clear all pending delayed commits and aborted retype state (e.g. on profile switch).
+    pub fn clear_all(&mut self) {
+        self.pending.clear();
+        self.aborted = None;
+        self.peak_comp_snap = None;
+    }
+
     #[cfg(test)]
     pub fn pending_len(&self) -> usize {
         self.pending.len()
