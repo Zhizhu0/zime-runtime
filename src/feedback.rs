@@ -138,12 +138,24 @@ pub enum RetypeResolution {
     },
 }
 
-/// Coordinates delayed `UserProfile` commits and aborted/deleted retype alignment.
+/// Effect of an idle `Backspace` on the speculative `PendingCommit` buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackspaceOutcome {
+    /// No pending commit was touched.
+    None,
+    /// Deleted one char from the trailing pending commit (tail segment may now be trimmed).
+    Trimmed,
+    /// Deleted the last remaining char of the trailing pending commit and removed it.
+    DroppedEntry,
+}
+
+/// Coordinates delayed persistence / undoable `PendingCommit` tracking and aborted/deleted retype alignment.
 #[derive(Debug, Default)]
 pub struct CommitFeedbackTracker {
     pending: VecDeque<PendingCommit>,
     peak_comp_snap: Option<HardExampleSnapshot>,
     aborted: Option<AbortedAttempt>,
+    had_tail_trim: bool,
 }
 
 impl CommitFeedbackTracker {
@@ -211,14 +223,21 @@ impl CommitFeedbackTracker {
     /// Handle one idle `Backspace` (1 Unicode scalar deleted before the caret).
     /// Returns `true` if a buffered `PendingCommit` was fully deleted and promoted to `AbortedAttempt`.
     pub fn on_idle_backspace(&mut self, now: Instant) -> bool {
+        self.on_idle_backspace_outcome(now) == BackspaceOutcome::DroppedEntry
+    }
+
+    /// Handle one idle `Backspace` and report whether the speculative pending buffer changed
+    /// so `ZimeRuntime` can immediately roll back or trim the in-memory `UserProfile`.
+    pub fn on_idle_backspace_outcome(&mut self, now: Instant) -> BackspaceOutcome {
         let Some(last) = self.pending.back_mut() else {
-            return false;
+            return BackspaceOutcome::None;
         };
         if last.remaining_chars > 0 {
             last.remaining_chars -= 1;
         }
         if last.remaining_chars == 0 {
             let deleted = self.pending.pop_back().unwrap();
+            self.had_tail_trim = true;
             if deleted.raw_keys.chars().count() >= 2 {
                 let snap = deleted.snapshot.unwrap_or_else(|| HardExampleSnapshot {
                     page: String::new(),
@@ -241,9 +260,40 @@ impl CommitFeedbackTracker {
                     commit_count: 0,
                 });
             }
-            return true;
+            return BackspaceOutcome::DroppedEntry;
         }
-        false
+        self.had_tail_trim = true;
+        BackspaceOutcome::Trimmed
+    }
+
+    /// Return the speculative ready-commit preview for the most recently pushed pending entry.
+    pub fn last_pending_ready_preview(&self) -> Option<ReadyCommit> {
+        self.pending.back().cloned().and_then(trim_pending_to_ready)
+    }
+
+    /// Return trimmed ready-commit snapshots for all currently buffered `PendingCommit` entries
+    /// in insertion order, used to materialize speculative in-memory learning immediately.
+    pub fn pending_ready_preview(&self) -> Vec<ReadyCommit> {
+        self.pending
+            .iter()
+            .cloned()
+            .filter_map(trim_pending_to_ready)
+            .collect()
+    }
+
+    /// True when no speculative `PendingCommit` entries are waiting in memory.
+    pub fn is_pending_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// True if any pending commit was trimmed or dropped via `Backspace` since the last flush.
+    pub fn had_tail_trim(&self) -> bool {
+        self.had_tail_trim
+    }
+
+    /// Reset the tail-trim dirty marker after reconciling the confirmed baseline.
+    pub fn clear_tail_trim_flag(&mut self) {
+        self.had_tail_trim = false;
     }
 
     /// Flush entries that expired by TTL or pushed the queue past capacity limits.
@@ -299,6 +349,7 @@ impl CommitFeedbackTracker {
         self.pending.clear();
         self.aborted = None;
         self.peak_comp_snap = None;
+        self.had_tail_trim = false;
     }
 
     #[cfg(test)]

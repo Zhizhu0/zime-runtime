@@ -22,6 +22,16 @@ pub trait PlatformSettingsHooks: Send + Sync {
 
     fn open_skin_editor(&self, _skin_id: Option<&str>) {}
 
+    fn open_toolbox(&self, _tab: &str) {}
+
+    fn copy_text(&self, _text: &str) -> Result<(), String> {
+        Err("当前平台前端未提供剪切板写入能力".to_string())
+    }
+
+    fn commit_text_to_target(&self, _text: &str) -> Result<(), String> {
+        Err("当前平台前端未提供文本直接上屏能力".to_string())
+    }
+
     fn render_skin_preview(
         &self,
         _skin_json: &str,
@@ -144,6 +154,9 @@ pub(crate) fn handle_http(
         let _ = reader.read_exact(&mut body);
     }
     if crate::skin_api::try_handle_skin_route(&mut stream, method, path, query, &body, &engine, &hooks) {
+        return;
+    }
+    if crate::toolbox_api::try_handle_toolbox_route(&mut stream, method, path, &body, &engine, &hooks) {
         return;
     }
     let body_str = String::from_utf8_lossy(&body);

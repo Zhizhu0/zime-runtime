@@ -38,6 +38,9 @@ let AUTO_SYNC_TIMER = null;
 let AUTO_SYNC_IN_FLIGHT = false;
 let AUTO_SYNC_QUEUED = false;
 let TOAST_TIMER = null;
+let STATS_POLL_TIMER = null;
+let TOOLBOX_DATA = null;
+let TB_EDITING_PHRASE_ID = null;
 let EVENT_SOURCE = null;
 let SSE_HAD_ERROR = false;
 let LIVE_LOG_LINES = [];
@@ -77,6 +80,8 @@ let LAST_SERVER_INPUT = {
 
 const TAB_TITLES = {
   home: '总览',
+  stats: '打字统计',
+  toolbox: '小工具',
   habits: '输入习惯',
   keyboard: '双拼与键位',
   smart: '智能与记忆',
@@ -326,7 +331,15 @@ function switchTab(tab, opts = {}) {
   if (tab === 'system') refreshRawJson();
   if (tab === 'smart') { loadUserWords(); refreshPhase3Ai(); }
   if (tab === 'skins') { loadSkinsTab(); }
+  if (tab === 'toolbox') { loadToolboxOverview(); }
   if (tab === 'context') refreshLogs();
+  if (tab === 'stats') {
+    refreshTypingStats(false);
+    renderTypingStatsPage();
+    startStatsIdleTimer();
+  } else {
+    stopStatsIdleTimer();
+  }
   if (tab === 'downloads') {
     fetchDownloadSnapshot();
     renderDownloadManager();
@@ -704,6 +717,7 @@ function applyLiveStatsPush(data) {
     renderPhase3AiStatusOnly();
   }
   renderHome();
+  if (ACTIVE_TAB === 'stats') renderTypingStatsPage();
 }
 
 // ============================================================================
@@ -946,20 +960,20 @@ function renderHome() {
       },
       (() => {
         const ts = TYPING_STATS || {};
+        const todayChars = Number(ts.today_chars_all_devices || 0);
         const totalChars = Number(ts.total_chars_all_devices || 0);
-        const totalCommits = Number(ts.total_commits_all_devices || 0);
-        const devCnt = Number(ts.device_count || 1);
-        const devTitle = ts.current_device_id
-          ? `当前设备: ${ts.current_device_name || ''} (${ts.current_device_id}) · 本机 ${Number(ts.current_device_chars || 0).toLocaleString()} 字`
-          : '点击刷新累计字数';
+        const liveCpm = Number(ts.live_cpm || 0);
+        const pillTxt = liveCpm > 0
+          ? `${liveCpm} 字/分`
+          : `今日 ${todayChars.toLocaleString()} 字`;
         return {
           ico: '⌨', bg: 'rgba(16,185,129,0.12)', color: '#10b981',
-          name: '累计输入字数',
-          ok: totalChars > 0,
-          pill: { cls: totalChars > 0 ? 'ok' : 'muted', txt: `${totalChars.toLocaleString()} 字` },
-          stat: `全设备总和 · 共 ${devCnt} 台设备 · 上屏 ${totalCommits.toLocaleString()} 次`,
-          title: devTitle,
-          action: `refreshTypingStats(true)`,
+          name: '打字统计',
+          ok: todayChars > 0 || totalChars > 0,
+          pill: { cls: liveCpm > 0 ? 'active' : (totalChars > 0 ? 'ok' : 'muted'), txt: pillTxt },
+          stat: `累计 ${totalChars.toLocaleString()} 字 · 点击查看速度与趋势`,
+          title: '打开打字统计页面',
+          action: `switchTab('stats')`,
         };
       })(),
     ];
@@ -1110,7 +1124,7 @@ function ensureInputCfg() {
       script_mode: 'simplified',
       inline_setting_candidates: true,
       show_corrected_preedit: true,
-      shortcuts: { toggle_input_mode: 'shift', toggle_punctuation_mode: '', toggle_script_mode: '' },
+      shortcuts: { toggle_input_mode: 'shift', toggle_punctuation_mode: '', toggle_script_mode: '', open_toolbox: '' },
     };
   }
   if (typeof CFG.input.numpad_decimal_always_english !== 'boolean') {
@@ -1120,7 +1134,7 @@ function ensureInputCfg() {
     CFG.input.period_after_digit_english = true;
   }
   if (!CFG.input.shortcuts) {
-    CFG.input.shortcuts = { toggle_input_mode: 'shift', toggle_punctuation_mode: '', toggle_script_mode: '' };
+    CFG.input.shortcuts = { toggle_input_mode: 'shift', toggle_punctuation_mode: '', toggle_script_mode: '', open_toolbox: '' };
   }
 }
 
@@ -1168,6 +1182,8 @@ function renderInputHabits() {
   setSc('scToggleInput', 'scPreviewInput', sc.toggle_input_mode);
   setSc('scTogglePunct', 'scPreviewPunct', sc.toggle_punctuation_mode);
   setSc('scToggleScript', 'scPreviewScript', sc.toggle_script_mode);
+  setSc('scOpenToolbox', 'scPreviewToolbox', sc.open_toolbox);
+  updateToolboxShortcutHints();
 }
 
 async function setInputModeInstant(field, val) {
@@ -1211,9 +1227,10 @@ function setInputMode(field, val) { setInputModeInstant(field, val); }
 function setShortcutValue(field, val, immediate = false) {
   ensureInputCfg();
   CFG.input.shortcuts[field] = (val || '').trim().toLowerCase();
-  const prevMap = { toggle_input_mode: 'scPreviewInput', toggle_punctuation_mode: 'scPreviewPunct', toggle_script_mode: 'scPreviewScript' };
+  const prevMap = { toggle_input_mode: 'scPreviewInput', toggle_punctuation_mode: 'scPreviewPunct', toggle_script_mode: 'scPreviewScript', open_toolbox: 'scPreviewToolbox' };
   const pv = document.getElementById(prevMap[field]);
   if (pv) pv.innerHTML = renderKeycapsHtml(CFG.input.shortcuts[field]);
+  if (field === 'open_toolbox') updateToolboxShortcutHints();
   markDirty(immediate ? 0 : 350);
 }
 
@@ -1758,6 +1775,149 @@ function renderPhase3AiStatusOnly() {
   }
 }
 
+function startStatsIdleTimer() {
+  stopStatsIdleTimer();
+  STATS_POLL_TIMER = setInterval(() => {
+    if (ACTIVE_TAB === 'stats') refreshTypingStats(false);
+  }, 3000);
+}
+
+function stopStatsIdleTimer() {
+  if (STATS_POLL_TIMER) {
+    clearInterval(STATS_POLL_TIMER);
+    STATS_POLL_TIMER = null;
+  }
+}
+
+function formatActiveDuration(secs) {
+  const s = Math.max(0, Math.floor(Number(secs || 0)));
+  if (s < 60) return `${s} 秒`;
+  const m = Math.floor(s / 60);
+  const rs = s % 60;
+  if (m < 60) return rs > 0 ? `${m} 分 ${rs} 秒` : `${m} 分钟`;
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  return rm > 0 ? `${h} 小时 ${rm} 分` : `${h} 小时`;
+}
+
+function formatStatsDateTime(ts) {
+  const n = Number(ts || 0);
+  if (!n) return '—';
+  const d = new Date(n * 1000);
+  const pad = v => String(v).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function renderTypingStatsPage() {
+  const ts = TYPING_STATS || {};
+  const todayDate = ts.today_date || '';
+  const todayChars = Number(ts.today_chars_all_devices || 0);
+  const todayCommits = Number(ts.today_commits_all_devices || 0);
+  const totalChars = Number(ts.total_chars_all_devices || 0);
+  const totalCommits = Number(ts.total_commits_all_devices || 0);
+  const devCnt = Number(ts.device_count || 1);
+  const activeSecs = Number(ts.today_active_secs || 0);
+  const liveCpm = Number(ts.live_cpm || 0);
+  const avgCpm = Number(ts.today_avg_cpm || 0);
+  const peakCpm = Number(ts.today_peak_cpm || 0);
+
+  const setText = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
+  setText('statsDateSub', todayDate ? `${todayDate} · 实时统计本机与全设备输入情况` : '实时统计本机与全设备输入情况');
+  setText('statsTodayChars', todayChars.toLocaleString());
+  setText('statsTodayCommits', `今日上屏 ${todayCommits.toLocaleString()} 次`);
+  setText('statsLiveCpm', liveCpm.toLocaleString());
+  setText('statsLiveMeta', liveCpm > 0 ? '近 60 秒滑动窗口实时计算' : '停顿超过 15 秒自动归零');
+  setText('statsAvgCpm', avgCpm.toLocaleString());
+  setText('statsActiveDur', `活跃时长 ${formatActiveDuration(activeSecs)}`);
+  setText('statsPeakCpm', peakCpm.toLocaleString());
+  setText('statsTotalSub', `全设备累计 ${totalChars.toLocaleString()} 字`);
+  setText('statsAllTotalPill', `累计 ${totalChars.toLocaleString()} 字`);
+  setText('statsDeviceSummary', `共 ${devCnt} 台设备 · 累计上屏 ${totalCommits.toLocaleString()} 次`);
+
+  const livePill = document.getElementById('statsLiveStatePill');
+  if (livePill) {
+    livePill.className = liveCpm > 0 ? 'status-pill active' : 'status-pill muted';
+    livePill.textContent = liveCpm > 0 ? '打字中' : '空闲';
+  }
+
+  const chart = document.getElementById('statsTrendChart');
+  const days = Array.isArray(ts.recent_days) ? ts.recent_days : [];
+  if (chart) {
+    if (!days.length) {
+      chart.innerHTML = `<div class="stats-empty">暂无每日趋势数据</div>`;
+    } else {
+      const maxChars = Math.max(1, ...days.map(d => Number(d.chars || 0)));
+      const sum14 = days.reduce((acc, d) => acc + Number(d.chars || 0), 0);
+      const peakDay = days.reduce((best, d) => Number(d.chars || 0) > Number(best.chars || 0) ? d : best, days[0]);
+      setText('statsTrendPeak', `单日最高 ${Number(peakDay.chars || 0).toLocaleString()} 字`);
+      setText('statsTrendSummary', `近 ${days.length} 天合计 ${sum14.toLocaleString()} 字 · 日均 ${Math.round(sum14 / days.length).toLocaleString()} 字`);
+      chart.innerHTML = `<div class="stats-bars">${days.map(d => {
+        const c = Number(d.chars || 0);
+        const hPct = c > 0 ? Math.max(6, Math.round((c / maxChars) * 100)) : 2;
+        const isToday = d.date === todayDate;
+        const shortDate = String(d.date || '').slice(5);
+        const tip = `${d.date}\n输入: ${c.toLocaleString()} 字\n上屏: ${Number(d.commits || 0).toLocaleString()} 次\n活跃: ${formatActiveDuration(d.active_secs)}\n均速: ${Number(d.avg_cpm || 0)} 字/分\n峰值: ${Number(d.peak_cpm || 0)} 字/分`;
+        return `
+          <div class="stats-bar-col ${isToday ? 'today' : ''} ${c === 0 ? 'zero' : ''}" title="${escHtml(tip)}">
+            <div class="stats-bar-val mono">${c > 0 ? (c >= 1000 ? `${(c / 1000).toFixed(1)}k` : c) : ''}</div>
+            <div class="stats-bar-track">
+              <div class="stats-bar-fill" style="height:${hPct}%"></div>
+            </div>
+            <div class="stats-bar-label mono">${isToday ? '今日' : escHtml(shortDate)}</div>
+          </div>`;
+      }).join('')}</div>`;
+    }
+  }
+
+  const devList = document.getElementById('statsDeviceList');
+  if (devList) {
+    const devMap = ts.devices || {};
+    const entries = Object.entries(devMap).sort((a, b) => {
+      const aCur = a[0] === ts.current_device_id ? 1 : 0;
+      const bCur = b[0] === ts.current_device_id ? 1 : 0;
+      if (aCur !== bCur) return bCur - aCur;
+      return Number((b[1] || {}).total_chars || 0) - Number((a[1] || {}).total_chars || 0);
+    });
+    if (!entries.length) {
+      devList.innerHTML = `<div class="stats-empty">暂无设备统计记录</div>`;
+    } else {
+      devList.innerHTML = entries.map(([id, d]) => {
+        const isCur = id === ts.current_device_id;
+        const tb = (d.daily && todayDate && d.daily[todayDate]) ? d.daily[todayDate] : {};
+        const dToday = Number(tb.chars || 0);
+        const dTotal = Number(d.total_chars || 0);
+        const dCommits = Number(d.total_commits || 0);
+        const plat = String(d.platform || 'unknown').toUpperCase();
+        return `
+          <div class="stats-device-item ${isCur ? 'current' : ''}">
+            <div class="stats-dev-left">
+              <div class="stats-dev-title">
+                <span>${escHtml(d.device_name || id)}</span>
+                ${isCur ? '<span class="status-pill ok">当前设备</span>' : ''}
+                <span class="chip-muted mono">${escHtml(plat)}</span>
+              </div>
+              <div class="stats-dev-meta mono">ID: ${escHtml(id)} · 最近活跃 ${escHtml(formatStatsDateTime(d.updated_ts))}</div>
+            </div>
+            <div class="stats-dev-metrics mono">
+              <div class="stats-dev-metric">
+                <div class="stats-dev-num">${dToday.toLocaleString()}</div>
+                <div class="stats-dev-lbl">今日字数</div>
+              </div>
+              <div class="stats-dev-metric">
+                <div class="stats-dev-num">${dTotal.toLocaleString()}</div>
+                <div class="stats-dev-lbl">累计字数</div>
+              </div>
+              <div class="stats-dev-metric">
+                <div class="stats-dev-num">${dCommits.toLocaleString()}</div>
+                <div class="stats-dev-lbl">累计上屏</div>
+              </div>
+            </div>
+          </div>`;
+      }).join('');
+    }
+  }
+}
+
 async function refreshTypingStats(showToast = false) {
   try {
     const r = await fetch('/api/typing_stats');
@@ -1765,9 +1925,10 @@ async function refreshTypingStats(showToast = false) {
     if (d && d.ok && d.typing_stats) {
       TYPING_STATS = d.typing_stats;
       renderHome();
+      if (ACTIVE_TAB === 'stats') renderTypingStatsPage();
       if (showToast) {
         const ts = TYPING_STATS;
-        toast(`累计已输入 ${Number(ts.total_chars_all_devices || 0).toLocaleString()} 字（共 ${ts.device_count || 1} 台设备）`);
+        toast(`今日 ${Number(ts.today_chars_all_devices || 0).toLocaleString()} 字 · 累计 ${Number(ts.total_chars_all_devices || 0).toLocaleString()} 字`);
       }
     }
   } catch (_) {}
@@ -3276,7 +3437,7 @@ function renderChannels() {
     div.innerHTML = `
       <div class="ch-head">
         <span class="ch-tag"><span class="ch-pill" style="background:${m.color}"></span>${m.name}</span>
-        <label class="switch"><input type="checkbox" ${ch.enabled ? 'checked' : ''} onchange="CFG.channels.${m.key}.enabled=this.checked;markDirty()" /><span class="slider"></span></label>
+        <label class="switch"><input type="checkbox" ${ch.enabled ? 'checked' : ''} onchange="CFG.channels.${m.key}.enabled=this.checked;updateToolboxShortcutHints();markDirty()" /><span class="slider"></span></label>
       </div>
       <div class="ctrl-pair">
         <span style="font-size:12px;color:var(--muted);width:74px">权重</span>
@@ -3295,6 +3456,7 @@ function renderChannels() {
     grid.appendChild(div);
   }
   updateChannelPresetButtons();
+  updateToolboxShortcutHints();
 }
 
 function updateChannelPresetButtons() {
@@ -3716,6 +3878,134 @@ async function resetDefaults() {
     recordServerInputState(CFG);
     renderAll();
     toast('已恢复初始空白状态');
+  }
+}
+
+async function openToolboxWindow(tab = 'calc') {
+  try {
+    const r = await fetch('/api/toolbox/open', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tab }),
+    });
+    const d = await r.json();
+    if (!d || !d.ok) toast('打开小工具失败', true);
+  } catch (_) {}
+}
+
+async function loadToolboxOverview() {
+  try {
+    const r = await fetch('/api/toolbox');
+    const d = await r.json();
+    if (d && d.ok && d.toolbox) {
+      TOOLBOX_DATA = d.toolbox;
+      renderToolboxOverview();
+    }
+  } catch (_) {}
+}
+
+function renderToolboxOverview() {
+  const tb = TOOLBOX_DATA || { calc_history: [], clipboard: [], phrases: [], symbol_categories: [] };
+  const clipCnt = Array.isArray(tb.clipboard) ? tb.clipboard.length : 0;
+  const phraseCnt = Array.isArray(tb.phrases) ? tb.phrases.length : 0;
+  const symCatCnt = Array.isArray(tb.symbol_categories) ? tb.symbol_categories.length : 6;
+  const calcCnt = Array.isArray(tb.calc_history) ? tb.calc_history.length : 0;
+
+  const grid = document.getElementById('toolboxOverviewGrid');
+  if (grid) {
+    const cards = [
+      {
+        tab: 'calc',
+        ico: '算',
+        bg: 'rgba(59,102,245,0.12)',
+        color: '#3b66f5',
+        name: '计算器',
+        pill: { cls: 'active', txt: '极简悬浮' },
+        stat: calcCnt > 0 ? `随输随算 · 近期 ${calcCnt} 条记录` : '随输随算 · 回车直接上屏',
+      },
+      {
+        tab: 'clipboard',
+        ico: '剪',
+        bg: 'rgba(16,185,129,0.12)',
+        color: '#10b981',
+        name: '剪切板',
+        pill: { cls: clipCnt > 0 ? 'ok' : 'muted', txt: `${clipCnt} 条记录` },
+        stat: '自动捕获文本 · 点击即上屏',
+      },
+      {
+        tab: 'phrases',
+        ico: '语',
+        bg: 'rgba(124,58,237,0.12)',
+        color: '#7c3aed',
+        name: '常用语',
+        pill: { cls: phraseCnt > 0 ? 'ok' : 'muted', txt: `${phraseCnt} 条` },
+        stat: '小窗内直接增删改 · 点击直发',
+      },
+      {
+        tab: 'symbols',
+        ico: '符',
+        bg: 'rgba(245,158,11,0.14)',
+        color: '#d97706',
+        name: '符号',
+        pill: { cls: 'ok', txt: `${symCatCnt} 大分类` },
+        stat: '标点 / 拼音 / 箭头 / 数学 / 颜文字',
+      },
+    ];
+    grid.innerHTML = cards.map(c => `
+      <div class="cap-card tb-launch-card" onclick="openToolboxWindow('${c.tab}')">
+        <div class="cap-top">
+          <div class="cap-ico" style="background:${c.bg};color:${c.color}">${c.ico}</div>
+          <span class="status-pill ${c.pill.cls}">${escHtml(c.pill.txt)}</span>
+        </div>
+        <div>
+          <div class="cap-name">${escHtml(c.name)}</div>
+          <div class="cap-stat">${escHtml(c.stat)}</div>
+        </div>
+      </div>
+    `).join('');
+  }
+
+  updateToolboxShortcutHints();
+}
+
+function updateToolboxShortcutHints() {
+  const sc = String((((CFG && CFG.input && CFG.input.shortcuts) || {}).open_toolbox) || '').trim().toLowerCase();
+  const spOn = !!(CFG && CFG.channels && CFG.channels.shuangpin && CFG.channels.shuangpin.enabled);
+  const qpOn = !!(CFG && CFG.channels && CFG.channels.quanpin && CFG.channels.quanpin.enabled);
+  const isUnmodLetter = /^[a-z]$/.test(sc);
+  const inlineOn = !(CFG && CFG.input && CFG.input.inline_setting_candidates === false);
+
+  let modeNote = '';
+  let warnColor = 'var(--muted)';
+  if (isUnmodLetter) {
+    if (spOn) {
+      modeNote = `当前双拼通道已开启，单键 ${sc.toUpperCase()} 已自动让位给双拼声母；关闭双拼切到纯全拼时生效，或改用 Alt+${sc.toUpperCase()}`;
+      warnColor = '#d97706';
+    } else if (qpOn) {
+      modeNote = `纯全拼空闲态可用（不影响 lvse/nv 等输入）`;
+      warnColor = 'var(--ok, #059669)';
+    } else {
+      modeNote = `请先开启全拼通道，或改用 Alt+${sc.toUpperCase()} 等组合键`;
+      warnColor = '#d97706';
+    }
+  }
+
+  const scHint = document.getElementById('scToolboxHint');
+  if (scHint) {
+    scHint.textContent = modeNote;
+    scHint.style.color = warnColor;
+  }
+
+  const scText = document.getElementById('tbShortcutStatusText');
+  if (scText) {
+    let scPart = '快捷键：未绑定';
+    if (sc) {
+      scPart = isUnmodLetter && modeNote
+        ? `快捷键：${sc.toUpperCase()}（${modeNote}）`
+        : `快捷键：${sc.toUpperCase()}（呼出 1-4 选择栏）`;
+    }
+    const inPart = inlineOn ? '打字快切：已开启（打「计算器/剪切板/常用语/符号/小工具」）' : '打字快切：已关闭';
+    scText.textContent = `${scPart} · ${inPart}`;
   }
 }
 

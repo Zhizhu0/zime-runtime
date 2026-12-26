@@ -5,3 +5,4 @@
 pub const SETTINGS_HTML: &str = include_str!("settings_ui/index.html");
 pub const SETTINGS_CSS: &str = include_str!("settings_ui/styles.css");
 pub const SETTINGS_JS: &str = include_str!("settings_ui/app.js");
+pub const TOOLBOX_HTML: &str = include_str!("settings_ui/toolbox.html");

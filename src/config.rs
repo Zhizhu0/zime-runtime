@@ -52,6 +52,10 @@ pub struct ShortcutSettings {
     /// Toggle Simplified / Traditional Chinese output mode. Default: `""` (empty / disabled).
     #[serde(default)]
     pub toggle_script_mode: String,
+    /// Open candidate-bar Toolbox quick menu (`1 计算器 / 2 剪切板 / 3 常用语 / 4 符号`).
+    /// Default: `""` (unbound / disabled).
+    #[serde(default)]
+    pub open_toolbox: String,
 }
 
 impl Default for ShortcutSettings {
@@ -60,6 +64,7 @@ impl Default for ShortcutSettings {
             toggle_input_mode: default_toggle_input_mode(),
             toggle_punctuation_mode: String::new(),
             toggle_script_mode: String::new(),
+            open_toolbox: String::new(),
         }
     }
 }

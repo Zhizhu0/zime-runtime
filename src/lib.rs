@@ -14,6 +14,8 @@ pub mod settings_html;
 pub mod shortcuts;
 pub mod skin;
 pub mod skin_api;
+pub mod toolbox;
+pub mod toolbox_api;
 pub mod typing_stats;
 pub mod user_store;
 
@@ -36,6 +38,13 @@ pub use skin::{
     SkinAssetInfo, SkinContext, SkinManager, SkinNode, SkinPackage, SkinSettings, SkinSummary,
     SkinTokens, SkinValidationReport, SurfaceDef, WidgetPackage, DEFAULT_SKIN_ID,
 };
-pub use typing_stats::{DeviceTypingStats, TypingStatsFile, TypingStatsSnapshot, TypingStatsStore};
+pub use toolbox::{
+    CalcHistoryItem, ClipboardItem, ClipboardKind, QuickPhrase, SymbolCategory, ToolboxSnapshot,
+    ToolboxStore, ToolboxTab,
+};
+pub use typing_stats::{
+    DailyStatsPoint, DailyTypingBucket, DeviceTypingStats, TypingStatsFile, TypingStatsSnapshot,
+    TypingStatsStore,
+};
 pub use user_store::{UserProfileManager, UserProfileMode};
 pub use zime_core;

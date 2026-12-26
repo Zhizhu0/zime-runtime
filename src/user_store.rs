@@ -86,12 +86,22 @@ impl Drop for AsyncProfileSaver {
     }
 }
 
+/// Immutable confirmed baseline captured once when the first speculative commit enters memory.
+/// Enables O(1) rollback on `Backspace` and guarantees unconfirmed commits never persist to disk.
+struct ConfirmedCheckpoint {
+    view: Arc<UserLexiconView>,
+    last_single_commit: Option<(String, Vec<u16>, u64)>,
+    last_custom_prefix: Option<(String, String, Vec<UserPhraseAtom>, u64)>,
+    recent_committed: Vec<(String, u64)>,
+}
+
 /// Cross-platform owner of the mutable `UserProfile`, personalized learning state, disk
 /// persistence, and compiled immutable `Arc<UserLexiconView>` snapshots handed to `zime-core`.
 pub struct UserProfileManager {
     profile: UserProfile,
     profile_path: Option<PathBuf>,
     view: Arc<UserLexiconView>,
+    checkpoint: Option<ConfirmedCheckpoint>,
     clock_offset_secs: i64,
     last_single_commit: Option<(String, Vec<u16>, u64)>,
     last_custom_prefix: Option<(String, String, Vec<UserPhraseAtom>, u64)>,
@@ -133,6 +143,7 @@ impl UserProfileManager {
             profile,
             profile_path,
             view,
+            checkpoint: None,
             clock_offset_secs: 0,
             last_single_commit: None,
             last_custom_prefix: None,
@@ -236,29 +247,92 @@ impl UserProfileManager {
     }
 
     pub fn set_half_life_hours(&mut self, hours: f64, base_lexicon: &Lexicon) {
+        self.checkpoint = None;
         self.profile.half_life_hours = hours.max(0.01);
         self.rebuild_view(base_lexicon);
+    }
+
+    /// Capture the current confirmed state as a checkpoint if one is not already active (O(1) `Arc::clone`).
+    pub fn begin_or_keep_checkpoint(&mut self) {
+        if self.checkpoint.is_none() {
+            self.checkpoint = Some(ConfirmedCheckpoint {
+                view: Arc::clone(&self.view),
+                last_single_commit: self.last_single_commit.clone(),
+                last_custom_prefix: self.last_custom_prefix.clone(),
+                recent_committed: self.recent_committed.clone(),
+            });
+        }
+    }
+
+    /// True when speculative in-memory commits are layered on top of an active confirmed checkpoint.
+    #[inline]
+    pub fn has_checkpoint(&self) -> bool {
+        self.checkpoint.is_some()
+    }
+
+    /// Restore mutable learning state back to the confirmed checkpoint while keeping the checkpoint
+    /// active (used before replaying surviving pending commits after a partial `Backspace` or batch confirmation).
+    pub fn restore_checkpoint_keep(&mut self) {
+        if let Some(cp) = &self.checkpoint {
+            self.profile = cp.view.profile.clone();
+            self.view = Arc::clone(&cp.view);
+            self.last_single_commit = cp.last_single_commit.clone();
+            self.last_custom_prefix = cp.last_custom_prefix.clone();
+            self.recent_committed = cp.recent_committed.clone();
+        }
+    }
+
+    /// Discard speculative in-memory commits and revert to the confirmed baseline (O(1) view restore).
+    pub fn discard_checkpoint(&mut self) {
+        if let Some(cp) = self.checkpoint.take() {
+            self.profile = cp.view.profile.clone();
+            self.view = cp.view;
+            self.last_single_commit = cp.last_single_commit;
+            self.last_custom_prefix = cp.last_custom_prefix;
+            self.recent_committed = cp.recent_committed;
+        }
+    }
+
+    /// Promote the current live in-memory state as the new confirmed baseline (zero rebuild/copy).
+    pub fn promote_checkpoint(&mut self) {
+        self.checkpoint = None;
     }
 
     pub fn save_if_persistent(&mut self) -> Result<Option<PathBuf>, String> {
         let Some(path) = &self.profile_path else {
             return Ok(None);
         };
-        Self::save_profile_file(&self.profile, path)?;
-        self.commits_since_save = 0;
-        self.last_saved_vocab_count = self.profile.zh_words.len() + self.profile.en_words.len();
+        // Never persist unconfirmed speculative commits sitting above an active checkpoint.
+        let target_profile = match &self.checkpoint {
+            Some(cp) => &cp.view.profile,
+            None => &self.profile,
+        };
+        Self::save_profile_file(target_profile, path)?;
+        if self.checkpoint.is_none() {
+            self.commits_since_save = 0;
+            self.last_saved_vocab_count = target_profile.zh_words.len()
+                + target_profile.en_words.len()
+                + target_profile.custom_phrases.len();
+        }
         Ok(Some(path.clone()))
     }
 
-    /// Schedule a non-blocking coalesced background save using the immutable `Arc<UserLexiconView>`.
+    /// Schedule a non-blocking coalesced background save using the confirmed immutable `Arc<UserLexiconView>`.
     pub fn schedule_background_save(&mut self) {
         let Some(path) = &self.profile_path else {
             return;
         };
-        self.saver.enqueue(Arc::clone(&self.view), path.clone());
-        self.commits_since_save = 0;
-        self.last_saved_vocab_count =
-            self.profile.zh_words.len() + self.profile.en_words.len() + self.profile.custom_phrases.len();
+        let target_view = match &self.checkpoint {
+            Some(cp) => Arc::clone(&cp.view),
+            None => Arc::clone(&self.view),
+        };
+        self.saver.enqueue(Arc::clone(&target_view), path.clone());
+        if self.checkpoint.is_none() {
+            self.commits_since_save = 0;
+            self.last_saved_vocab_count = target_view.profile.zh_words.len()
+                + target_view.profile.en_words.len()
+                + target_view.profile.custom_phrases.len();
+        }
     }
 
     pub fn bump_dirty_count(&mut self, n: usize) {
@@ -298,6 +372,7 @@ impl UserProfileManager {
         next.half_life_hours = half_life_hours;
         self.profile = next;
         self.profile_path = Some(path.clone());
+        self.checkpoint = None;
         self.last_single_commit = None;
         self.last_custom_prefix = None;
         self.recent_committed.clear();
@@ -321,6 +396,7 @@ impl UserProfileManager {
             ..UserProfile::default()
         };
         self.profile_path = None;
+        self.checkpoint = None;
         self.last_single_commit = None;
         self.last_custom_prefix = None;
         self.recent_committed.clear();
@@ -336,6 +412,7 @@ impl UserProfileManager {
             half_life_hours: hl,
             ..UserProfile::default()
         };
+        self.checkpoint = None;
         self.last_single_commit = None;
         self.last_custom_prefix = None;
         self.recent_committed.clear();

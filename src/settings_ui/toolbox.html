@@ -1,0 +1,683 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ZIME 小工具</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+<link rel="icon" type="image/x-icon" href="/favicon.ico" />
+<style>
+:root {
+  --bg: #f5f7fb;
+  --surface: #ffffff;
+  --surface-subtle: #f8fafd;
+  --surface-hover: #eef3fb;
+  --border: rgba(15, 23, 42, 0.09);
+  --border-strong: rgba(15, 23, 42, 0.16);
+  --text: #0f172a;
+  --text-secondary: #475569;
+  --muted: #64748b;
+  --accent: #3b66f5;
+  --accent-hover: #2d55df;
+  --accent-soft: rgba(59, 102, 245, 0.11);
+  --emerald: #10b981;
+  --emerald-soft: rgba(16, 185, 129, 0.12);
+  --amber: #d97706;
+  --amber-soft: rgba(245, 158, 11, 0.14);
+  --danger: #ef4444;
+  --danger-soft: rgba(239, 68, 68, 0.10);
+  --shadow: 0 4px 16px -4px rgba(15, 23, 42, 0.08);
+  --radius: 14px;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0c1018;
+    --surface: #151b28;
+    --surface-subtle: #111622;
+    --surface-hover: #1d2638;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.15);
+    --text: #f1f5f9;
+    --text-secondary: #cbd5e1;
+    --muted: #8b9bb4;
+    --accent: #5b82ff;
+    --accent-hover: #7496ff;
+    --accent-soft: rgba(91, 130, 255, 0.16);
+    --emerald: #34d399;
+    --emerald-soft: rgba(52, 211, 153, 0.14);
+    --amber: #fbbf24;
+    --amber-soft: rgba(245, 158, 11, 0.16);
+    --danger: #f87171;
+    --danger-soft: rgba(248, 113, 113, 0.14);
+    --shadow: 0 6px 20px -4px rgba(0, 0, 0, 0.45);
+  }
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  height: 100%;
+  font-family: "Microsoft YaHei UI", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  overflow: hidden;
+}
+body { display: flex; flex-direction: column; height: 100vh; }
+.mono { font-family: "Cascadia Code", Consolas, ui-monospace, monospace; font-variant-numeric: tabular-nums; }
+
+.tb-header {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 12px 14px 10px; background: var(--surface); border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.tb-tabs {
+  display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; flex: 1;
+}
+.tb-tab {
+  border: 1px solid transparent; background: transparent; color: var(--text-secondary);
+  font-family: inherit; font-size: 13px; font-weight: 700; padding: 8px 6px;
+  border-radius: 10px; cursor: pointer; transition: all 0.14s ease; white-space: nowrap;
+}
+.tb-tab:hover { background: var(--surface-hover); color: var(--text); }
+.tb-tab.active {
+  background: var(--accent-soft); color: var(--accent); border-color: rgba(59, 102, 245, 0.25);
+}
+
+.tb-body {
+  flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px;
+}
+.panel { display: none; flex-direction: column; gap: 12px; }
+.panel.active { display: flex; }
+
+.card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 14px; box-shadow: var(--shadow);
+}
+.input {
+  width: 100%; background: var(--surface-subtle); color: var(--text);
+  border: 1px solid var(--border-strong); border-radius: 10px;
+  padding: 9px 11px; font-size: 13.5px; font-family: inherit; outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+textarea.input { resize: vertical; min-height: 68px; line-height: 1.5; }
+
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  border: 1px solid var(--border-strong); background: var(--surface-subtle); color: var(--text);
+  font-family: inherit; font-size: 12.5px; font-weight: 600; padding: 6px 11px;
+  border-radius: 8px; cursor: pointer; transition: all 0.12s ease; white-space: nowrap;
+}
+.btn:hover { background: var(--surface-hover); }
+.btn-primary {
+  background: var(--accent); color: #fff; border-color: transparent;
+}
+.btn-primary:hover { background: var(--accent-hover); }
+.btn-emerald {
+  background: var(--emerald-soft); color: var(--emerald); border-color: rgba(16, 185, 129, 0.30);
+}
+.btn-danger {
+  background: var(--danger-soft); color: var(--danger); border-color: rgba(239, 68, 68, 0.25);
+}
+.btn-sm { padding: 4px 8px; font-size: 11.5px; border-radius: 7px; }
+.btn-ghost { background: transparent; border-color: transparent; color: var(--muted); }
+.btn-ghost:hover { background: var(--surface-hover); color: var(--text); }
+
+/* Calculator */
+.calc-display {
+  display: flex; flex-direction: column; gap: 8px;
+}
+.calc-expr {
+  font-size: 20px; font-weight: 700; padding: 12px 14px; text-align: right;
+}
+.calc-result-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 6px 4px 2px;
+}
+.calc-result-val {
+  font-size: 28px; font-weight: 800; color: var(--accent); overflow: hidden; text-overflow: ellipsis;
+}
+.calc-result-val.err { font-size: 14px; color: var(--danger); font-weight: 600; }
+.calc-actions { display: flex; gap: 6px; flex-shrink: 0; }
+.calc-pad {
+  display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px;
+}
+.calc-key {
+  padding: 13px 0; border-radius: 10px; border: 1px solid var(--border);
+  background: var(--surface-subtle); color: var(--text); font-size: 16px; font-weight: 700;
+  font-family: inherit; cursor: pointer; transition: all 0.1s ease;
+}
+.calc-key:hover { background: var(--surface-hover); }
+.calc-key:active { transform: scale(0.97); }
+.calc-key.op { color: var(--accent); background: var(--accent-soft); border-color: transparent; }
+.calc-key.eq { background: var(--accent); color: #fff; border-color: transparent; }
+.calc-key.eq:hover { background: var(--accent-hover); }
+.calc-key.warn { color: var(--danger); }
+
+.list-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px;
+}
+.list-title { font-size: 12.5px; font-weight: 700; color: var(--muted); }
+.item-list { display: flex; flex-direction: column; gap: 8px; }
+.item-card {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+  padding: 10px 12px; border-radius: 11px; background: var(--surface-subtle);
+  border: 1px solid var(--border); transition: border-color 0.12s;
+}
+.item-card:hover { border-color: var(--border-strong); }
+.item-card.pinned { border-color: rgba(245, 158, 11, 0.45); background: var(--amber-soft); }
+.item-main { flex: 1; min-width: 0; }
+.item-title {
+  font-size: 13px; font-weight: 700; display: flex; align-items: center; gap: 6px; margin-bottom: 3px;
+}
+.item-text {
+  font-size: 12.5px; color: var(--text-secondary); line-height: 1.48;
+  word-break: break-word; white-space: pre-wrap; max-height: 76px; overflow: hidden;
+}
+.item-meta { font-size: 11px; color: var(--muted); margin-top: 4px; }
+.item-ops { display: flex; gap: 4px; flex-shrink: 0; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
+.badge {
+  font-size: 10.5px; padding: 1px 6px; border-radius: 999px;
+  background: var(--accent-soft); color: var(--accent); font-weight: 700;
+}
+.badge.pin { background: var(--amber-soft); color: var(--amber); }
+
+.toolbar {
+  display: flex; align-items: center; gap: 8px;
+}
+.toolbar .input { flex: 1; padding: 7px 10px; font-size: 12.5px; }
+
+.phrase-form {
+  display: flex; flex-direction: column; gap: 8px;
+}
+.phrase-form-row {
+  display: grid; grid-template-columns: 1fr 110px; gap: 8px;
+}
+
+.sym-cats {
+  display: flex; flex-wrap: wrap; gap: 6px;
+}
+.sym-cat {
+  border: 1px solid var(--border); background: var(--surface-subtle); color: var(--text-secondary);
+  font-size: 12px; font-weight: 600; padding: 5px 10px; border-radius: 999px;
+  cursor: pointer; font-family: inherit;
+}
+.sym-cat.active {
+  background: var(--accent); color: #fff; border-color: transparent;
+}
+.sym-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(52px, 1fr)); gap: 7px;
+}
+.sym-grid.wide {
+  grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+}
+.sym-btn {
+  min-height: 44px; padding: 6px 8px; border-radius: 10px; border: 1px solid var(--border);
+  background: var(--surface-subtle); color: var(--text); font-size: 18px;
+  cursor: pointer; transition: all 0.12s ease; display: flex; align-items: center; justify-content: center;
+  font-family: "Segoe UI Symbol", "Microsoft YaHei UI", sans-serif;
+}
+.sym-grid.wide .sym-btn { font-size: 13px; }
+.sym-btn:hover { background: var(--accent-soft); border-color: rgba(59, 102, 245, 0.35); transform: translateY(-1px); }
+.sym-btn:active { transform: scale(0.95); }
+
+.empty {
+  text-align: center; padding: 26px 12px; color: var(--muted); font-size: 12.5px; line-height: 1.6;
+}
+.toast {
+  position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%) translateY(12px);
+  background: #0f172a; color: #fff; font-size: 12.5px; font-weight: 600;
+  padding: 7px 14px; border-radius: 999px; opacity: 0; pointer-events: none;
+  transition: all 0.18s ease; box-shadow: 0 10px 24px rgba(0, 0, 0, 0.3); z-index: 100;
+}
+.toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+.toast.err { background: var(--danger); }
+.switch-inline {
+  display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--muted);
+  cursor: pointer; white-space: nowrap;
+}
+</style>
+</head>
+<body>
+
+<header class="tb-header">
+  <nav class="tb-tabs">
+    <button class="tb-tab active" data-tab="calc" onclick="switchTab('calc')">🧮 计算器</button>
+    <button class="tb-tab" data-tab="clipboard" onclick="switchTab('clipboard')">📋 剪切板</button>
+    <button class="tb-tab" data-tab="phrases" onclick="switchTab('phrases')">💬 常用语</button>
+    <button class="tb-tab" data-tab="symbols" onclick="switchTab('symbols')">🔣 符号</button>
+  </nav>
+</header>
+
+<main class="tb-body">
+  <!-- 1. 计算器 -->
+  <section class="panel active" id="panel-calc">
+    <div class="card calc-display">
+      <input id="calcExpr" class="input calc-expr mono" placeholder="输入算式，如 (12+8)*3.5" autofocus />
+      <div class="calc-result-row">
+        <div class="calc-result-val mono" id="calcResult">0</div>
+        <div class="calc-actions">
+          <button class="btn btn-sm" onclick="copyText(lastCalcResult)">复制</button>
+          <button class="btn btn-sm btn-primary" onclick="commitText(lastCalcResult)">上屏</button>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="calc-pad">
+        <button class="calc-key warn" onclick="calcClear()">C</button>
+        <button class="calc-key op" onclick="calcAppend('(')">(</button>
+        <button class="calc-key op" onclick="calcAppend(')')">)</button>
+        <button class="calc-key op" onclick="calcBack()">⌫</button>
+        <button class="calc-key op" onclick="calcAppend('sqrt(')">√</button>
+        <button class="calc-key op" onclick="calcAppend('^')">^</button>
+        <button class="calc-key op" onclick="calcAppend('%')">%</button>
+        <button class="calc-key op" onclick="calcAppend('/')">÷</button>
+        <button class="calc-key" onclick="calcAppend('7')">7</button>
+        <button class="calc-key" onclick="calcAppend('8')">8</button>
+        <button class="calc-key" onclick="calcAppend('9')">9</button>
+        <button class="calc-key op" onclick="calcAppend('*')">×</button>
+        <button class="calc-key" onclick="calcAppend('4')">4</button>
+        <button class="calc-key" onclick="calcAppend('5')">5</button>
+        <button class="calc-key" onclick="calcAppend('6')">6</button>
+        <button class="calc-key op" onclick="calcAppend('-')">−</button>
+        <button class="calc-key" onclick="calcAppend('1')">1</button>
+        <button class="calc-key" onclick="calcAppend('2')">2</button>
+        <button class="calc-key" onclick="calcAppend('3')">3</button>
+        <button class="calc-key op" onclick="calcAppend('+')">+</button>
+        <button class="calc-key" onclick="calcAppend('pi')">π</button>
+        <button class="calc-key" onclick="calcAppend('0')">0</button>
+        <button class="calc-key" onclick="calcAppend('.')">.</button>
+        <button class="calc-key eq" onclick="calcSubmit()">=</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="list-head">
+        <span class="list-title">计算历史</span>
+        <button class="btn btn-sm btn-ghost" onclick="clearCalcHistory()">清空</button>
+      </div>
+      <div class="item-list" id="calcHistoryList"></div>
+    </div>
+  </section>
+
+  <!-- 2. 剪切板 -->
+  <section class="panel" id="panel-clipboard">
+    <div class="toolbar">
+      <input id="clipSearch" class="input" placeholder="搜索剪切板记录…" oninput="renderClipboard()" />
+      <button class="btn btn-sm btn-danger" onclick="clearClipboard(false)">清空未置顶</button>
+    </div>
+    <div class="card">
+      <div class="list-head">
+        <span class="list-title" id="clipCountLabel">剪切板历史（0）</span>
+        <button class="btn btn-sm btn-ghost" onclick="loadToolbox()">刷新</button>
+      </div>
+      <div class="item-list" id="clipList"></div>
+    </div>
+  </section>
+
+  <!-- 3. 常用语 -->
+  <section class="panel" id="panel-phrases">
+    <div class="card phrase-form">
+      <div class="list-head" style="margin-bottom:0">
+        <span class="list-title" id="phraseFormTitle">新增常用语</span>
+        <button class="btn btn-sm btn-ghost" id="phraseCancelEdit" style="display:none" onclick="resetPhraseForm()">取消编辑</button>
+      </div>
+      <div class="phrase-form-row">
+        <input id="phraseTitle" class="input" placeholder="标题（可选，留空自动截取）" />
+        <input id="phraseCat" class="input" placeholder="分类，如 回复" />
+      </div>
+      <textarea id="phraseContent" class="input" placeholder="输入常用语内容…"></textarea>
+      <div style="display:flex;justify-content:flex-end">
+        <button class="btn btn-primary" onclick="savePhrase()">保存常用语</button>
+      </div>
+    </div>
+    <div class="toolbar">
+      <input id="phraseSearch" class="input" placeholder="搜索常用语…" oninput="renderPhrases()" />
+    </div>
+    <div class="card">
+      <div class="list-head">
+        <span class="list-title" id="phraseCountLabel">我的常用语</span>
+      </div>
+      <div class="item-list" id="phraseList"></div>
+    </div>
+  </section>
+
+  <!-- 4. 符号 -->
+  <section class="panel" id="panel-symbols">
+    <div class="card">
+      <div class="list-head">
+        <span class="list-title">符号分类</span>
+        <label class="switch-inline">
+          <input type="checkbox" id="symDirectCommit" checked />
+          点击直接上屏
+        </label>
+      </div>
+      <div class="sym-cats" id="symCats"></div>
+    </div>
+    <div class="card">
+      <div class="sym-grid" id="symGrid"></div>
+    </div>
+  </section>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script>
+'use strict';
+let STATE = { calc_history: [], clipboard: [], phrases: [], symbol_categories: [] };
+let ACTIVE_TAB = 'calc';
+let ACTIVE_SYM_CAT = 'punct';
+let editingPhraseId = null;
+let lastCalcResult = '0';
+let calcDebounce = null;
+let toastTimer = null;
+
+function esc(s) {
+  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+function toast(msg, err = false) {
+  const el = document.getElementById('toast');
+  if (!el) return;
+  el.textContent = msg;
+  el.className = 'toast show' + (err ? ' err' : '');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.className = 'toast'; }, 1800);
+}
+
+function switchTab(tab) {
+  const valid = ['calc', 'clipboard', 'phrases', 'symbols'];
+  ACTIVE_TAB = valid.includes(tab) ? tab : 'calc';
+  document.querySelectorAll('.tb-tab').forEach(b => b.classList.toggle('active', b.dataset.tab === ACTIVE_TAB));
+  document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'panel-' + ACTIVE_TAB));
+  if (ACTIVE_TAB === 'calc') {
+    const inp = document.getElementById('calcExpr');
+    if (inp) setTimeout(() => inp.focus(), 40);
+  }
+  if (ACTIVE_TAB === 'clipboard') loadToolbox();
+}
+
+async function api(path, payload) {
+  const r = await fetch(path, payload === undefined ? {} : {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return await r.json();
+}
+
+async function loadToolbox() {
+  try {
+    const d = await api('/api/toolbox');
+    if (d && d.ok && d.toolbox) {
+      STATE = d.toolbox;
+      renderAll();
+    }
+  } catch (_) {}
+}
+
+function renderAll() {
+  renderCalcHistory();
+  renderClipboard();
+  renderPhrases();
+  renderSymbols();
+}
+
+// ---- Calculator ----
+function calcAppend(s) {
+  const el = document.getElementById('calcExpr');
+  el.value += s;
+  el.focus();
+  scheduleCalcPreview();
+}
+function calcClear() {
+  document.getElementById('calcExpr').value = '';
+  lastCalcResult = '0';
+  const r = document.getElementById('calcResult');
+  r.textContent = '0';
+  r.className = 'calc-result-val mono';
+}
+function calcBack() {
+  const el = document.getElementById('calcExpr');
+  el.value = el.value.slice(0, -1);
+  el.focus();
+  scheduleCalcPreview();
+}
+function scheduleCalcPreview() {
+  clearTimeout(calcDebounce);
+  const expr = document.getElementById('calcExpr').value.trim();
+  if (!expr) { calcClear(); return; }
+  calcDebounce = setTimeout(async () => {
+    const d = await api('/api/toolbox/calc', { expr, record: false });
+    const r = document.getElementById('calcResult');
+    if (d && d.ok && d.item) {
+      lastCalcResult = d.item.result;
+      r.textContent = d.item.result;
+      r.className = 'calc-result-val mono';
+    } else {
+      r.textContent = (d && d.error) || '算式有误';
+      r.className = 'calc-result-val err';
+    }
+  }, 120);
+}
+async function calcSubmit() {
+  const expr = document.getElementById('calcExpr').value.trim();
+  if (!expr) return;
+  const d = await api('/api/toolbox/calc', { expr, record: true });
+  const r = document.getElementById('calcResult');
+  if (d && d.ok && d.item) {
+    lastCalcResult = d.item.result;
+    r.textContent = d.item.result;
+    r.className = 'calc-result-val mono';
+    if (d.toolbox) STATE = d.toolbox;
+    renderCalcHistory();
+  } else {
+    r.textContent = (d && d.error) || '算式有误';
+    r.className = 'calc-result-val err';
+  }
+}
+async function clearCalcHistory() {
+  const d = await api('/api/toolbox/calc/clear', {});
+  if (d && d.ok && d.toolbox) {
+    STATE = d.toolbox;
+    renderCalcHistory();
+    toast('已清空计算历史');
+  }
+}
+function renderCalcHistory() {
+  const list = document.getElementById('calcHistoryList');
+  const items = STATE.calc_history || [];
+  if (!items.length) {
+    list.innerHTML = '<div class="empty">输入算式并按 Enter 保存历史记录</div>';
+    return;
+  }
+  list.innerHTML = items.map(h => `
+    <div class="item-card">
+      <div class="item-main" style="cursor:pointer" onclick="document.getElementById('calcExpr').value='${esc(h.expr).replace(/'/g,"\\'")}';scheduleCalcPreview()">
+        <div class="item-meta mono" style="margin-top:0">${esc(h.expr)} =</div>
+        <div class="item-title mono" style="color:var(--accent);font-size:16px">${esc(h.result)}</div>
+      </div>
+      <div class="item-ops">
+        <button class="btn btn-sm" data-val="${esc(h.result)}" onclick="copyText(this.dataset.val)">复制</button>
+        <button class="btn btn-sm btn-emerald" data-val="${esc(h.result)}" onclick="commitText(this.dataset.val)">上屏</button>
+      </div>
+    </div>
+  `).join('');
+}
+
+// ---- Clipboard ----
+function formatTime(ts) {
+  if (!ts) return '';
+  const d = new Date(ts * 1000);
+  const p = n => String(n).padStart(2, '0');
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+function renderClipboard() {
+  const q = (document.getElementById('clipSearch').value || '').trim().toLowerCase();
+  const all = STATE.clipboard || [];
+  const filtered = q ? all.filter(c => c.text.toLowerCase().includes(q)) : all;
+  document.getElementById('clipCountLabel').textContent = `剪切板历史（${filtered.length}）`;
+  const list = document.getElementById('clipList');
+  if (!filtered.length) {
+    list.innerHTML = '<div class="empty">暂无剪切板记录<br/>复制任意文本后会自动出现在这里</div>';
+    return;
+  }
+  list.innerHTML = filtered.map(c => `
+    <div class="item-card ${c.pinned ? 'pinned' : ''}">
+      <div class="item-main">
+        <div class="item-text">${esc(c.text)}</div>
+        <div class="item-meta mono">${c.pinned ? '<span class="badge pin">已置顶</span> ' : ''}${formatTime(c.ts)} · ${c.text.length} 字</div>
+      </div>
+      <div class="item-ops">
+        <button class="btn btn-sm btn-emerald" data-val="${esc(c.text)}" onclick="commitText(this.dataset.val)">上屏</button>
+        <button class="btn btn-sm" data-val="${esc(c.text)}" onclick="copyText(this.dataset.val)">复制</button>
+        <button class="btn btn-sm btn-ghost" onclick="pinClip(${c.id})">${c.pinned ? '取消置顶' : '置顶'}</button>
+        <button class="btn btn-sm btn-ghost" onclick="delClip(${c.id})">删</button>
+      </div>
+    </div>
+  `).join('');
+}
+async function pinClip(id) {
+  const d = await api('/api/toolbox/clipboard/pin', { id });
+  if (d && d.ok && d.toolbox) { STATE = d.toolbox; renderClipboard(); }
+}
+async function delClip(id) {
+  const d = await api('/api/toolbox/clipboard/delete', { id });
+  if (d && d.ok && d.toolbox) { STATE = d.toolbox; renderClipboard(); }
+}
+async function clearClipboard(includePinned) {
+  const d = await api('/api/toolbox/clipboard/clear', { include_pinned: includePinned });
+  if (d && d.ok && d.toolbox) { STATE = d.toolbox; renderClipboard(); toast('已清理剪切板'); }
+}
+
+// ---- Phrases ----
+function resetPhraseForm() {
+  editingPhraseId = null;
+  document.getElementById('phraseFormTitle').textContent = '新增常用语';
+  document.getElementById('phraseCancelEdit').style.display = 'none';
+  document.getElementById('phraseTitle').value = '';
+  document.getElementById('phraseCat').value = '';
+  document.getElementById('phraseContent').value = '';
+}
+function editPhrase(id) {
+  const item = (STATE.phrases || []).find(p => p.id === id);
+  if (!item) return;
+  editingPhraseId = id;
+  document.getElementById('phraseFormTitle').textContent = '编辑常用语';
+  document.getElementById('phraseCancelEdit').style.display = 'inline-flex';
+  document.getElementById('phraseTitle').value = item.title || '';
+  document.getElementById('phraseCat').value = item.category || '';
+  document.getElementById('phraseContent').value = item.content || '';
+  document.getElementById('phraseContent').focus();
+}
+async function savePhrase() {
+  const title = document.getElementById('phraseTitle').value;
+  const category = document.getElementById('phraseCat').value;
+  const content = document.getElementById('phraseContent').value;
+  if (!content.trim()) { toast('请填写常用语内容', true); return; }
+  const d = await api('/api/toolbox/phrases/save', { id: editingPhraseId, title, category, content });
+  if (d && d.ok && d.toolbox) {
+    STATE = d.toolbox;
+    resetPhraseForm();
+    renderPhrases();
+    toast('已保存常用语');
+  } else {
+    toast((d && d.error) || '保存失败', true);
+  }
+}
+async function delPhrase(id) {
+  const d = await api('/api/toolbox/phrases/delete', { id });
+  if (d && d.ok && d.toolbox) {
+    STATE = d.toolbox;
+    renderPhrases();
+    toast('已删除');
+  }
+}
+function renderPhrases() {
+  const q = (document.getElementById('phraseSearch').value || '').trim().toLowerCase();
+  const all = STATE.phrases || [];
+  const filtered = q
+    ? all.filter(p => (p.title + ' ' + p.content + ' ' + (p.category || '')).toLowerCase().includes(q))
+    : all;
+  document.getElementById('phraseCountLabel').textContent = `我的常用语（${filtered.length}）`;
+  const list = document.getElementById('phraseList');
+  if (!filtered.length) {
+    list.innerHTML = '<div class="empty">暂无常用语，可在上方添加</div>';
+    return;
+  }
+  list.innerHTML = filtered.map(p => `
+    <div class="item-card">
+      <div class="item-main">
+        <div class="item-title">
+          <span>${esc(p.title)}</span>
+          ${p.category ? `<span class="badge">${esc(p.category)}</span>` : ''}
+        </div>
+        <div class="item-text">${esc(p.content)}</div>
+      </div>
+      <div class="item-ops">
+        <button class="btn btn-sm btn-emerald" data-val="${esc(p.content)}" onclick="commitText(this.dataset.val)">上屏</button>
+        <button class="btn btn-sm" data-val="${esc(p.content)}" onclick="copyText(this.dataset.val)">复制</button>
+        <button class="btn btn-sm btn-ghost" onclick="editPhrase(${p.id})">编辑</button>
+        <button class="btn btn-sm btn-ghost" onclick="delPhrase(${p.id})">删</button>
+      </div>
+    </div>
+  `).join('');
+}
+
+// ---- Symbols ----
+function renderSymbols() {
+  const cats = STATE.symbol_categories || [];
+  if (!cats.length) return;
+  if (!cats.some(c => c.id === ACTIVE_SYM_CAT)) ACTIVE_SYM_CAT = cats[0].id;
+  document.getElementById('symCats').innerHTML = cats.map(c =>
+    `<button class="sym-cat ${c.id === ACTIVE_SYM_CAT ? 'active' : ''}" onclick="ACTIVE_SYM_CAT='${esc(c.id)}';renderSymbols()">${esc(c.name)}</button>`
+  ).join('');
+  const cur = cats.find(c => c.id === ACTIVE_SYM_CAT) || cats[0];
+  const grid = document.getElementById('symGrid');
+  grid.className = 'sym-grid' + (cur.id === 'kaomoji' ? ' wide' : '');
+  grid.innerHTML = (cur.items || []).map(sym =>
+    `<button class="sym-btn" title="${esc(sym)}" data-val="${esc(sym)}" onclick="onSymbolClick(this.dataset.val)">${esc(sym)}</button>`
+  ).join('');
+}
+function onSymbolClick(sym) {
+  if (document.getElementById('symDirectCommit').checked) {
+    commitText(sym);
+  } else {
+    copyText(sym);
+  }
+}
+
+// ---- Shared Actions ----
+async function copyText(text) {
+  if (text === undefined || text === null || String(text).length === 0) return;
+  const d = await api('/api/toolbox/copy', { text: String(text) });
+  if (d && d.ok) {
+    toast('已复制到剪切板');
+  } else if (navigator.clipboard) {
+    try { await navigator.clipboard.writeText(String(text)); toast('已复制到剪切板'); } catch (_) { toast('复制失败', true); }
+  } else {
+    toast((d && d.error) || '复制失败', true);
+  }
+}
+async function commitText(text) {
+  if (text === undefined || text === null || String(text).length === 0) return;
+  const d = await api('/api/toolbox/commit', { text: String(text) });
+  if (d && d.ok) {
+    toast('已上屏');
+  } else {
+    await copyText(text);
+    toast('已复制，请粘贴使用');
+  }
+}
+
+document.getElementById('calcExpr').addEventListener('input', scheduleCalcPreview);
+document.getElementById('calcExpr').addEventListener('keydown', e => {
+  if (e.key === 'Enter') { e.preventDefault(); calcSubmit(); }
+});
+
+const params = new URLSearchParams(location.search);
+switchTab(params.get('tab') || 'calc');
+loadToolbox();
+setInterval(() => {
+  if (ACTIVE_TAB === 'clipboard') loadToolbox();
+}, 2500);
+</script>
+</body>
+</html>

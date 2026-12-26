@@ -34,6 +34,12 @@
         <span class="nav-label">总览</span>
         <span class="nav-dot-status" id="navHomeStatusDot"></span>
       </button>
+      <button class="nav-btn" data-tab="stats">
+        <span class="nav-ico">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4.5 15.5v-5M10 15.5v-11M15.5 15.5V8.5" stroke-linecap="round"/><path d="M2.5 15.5h15" stroke-linecap="round"/></svg>
+        </span>
+        <span class="nav-label">打字统计</span>
+      </button>
     </div>
 
     <div class="nav-group">
@@ -61,6 +67,12 @@
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M10 3a7 7 0 1 0 0 14h1.5a1.5 1.5 0 0 0 0-3H10a1.5 1.5 0 0 1 0-3h3.5A3.5 3.5 0 0 0 17 7.5C17 5 13.9 3 10 3Z" stroke-linejoin="round"/><circle cx="7" cy="9" r="0.8" fill="currentColor"/><circle cx="10" cy="6.5" r="0.8" fill="currentColor"/><circle cx="13" cy="7.8" r="0.8" fill="currentColor"/></svg>
         </span>
         <span class="nav-label">外观与皮肤</span>
+      </button>
+      <button class="nav-btn" data-tab="toolbox">
+        <span class="nav-ico">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="2.5" y="6" width="15" height="10.5" rx="2.2"/><path d="M7 6V4.6A1.6 1.6 0 0 1 8.6 3h2.8A1.6 1.6 0 0 1 13 4.6V6M2.5 10.5h15" stroke-linecap="round"/></svg>
+        </span>
+        <span class="nav-label">小工具</span>
       </button>
     </div>
 
@@ -216,6 +228,84 @@
       </div>
     </section>
 
+    <!-- ==================== 1.5 TYPING STATS ==================== -->
+    <section class="section" id="tab-stats">
+      <div class="stats-head-bar">
+        <div>
+          <div class="stats-head-sub" id="statsDateSub">今日数据 · 实时更新</div>
+        </div>
+        <div class="stats-head-actions">
+          <span class="status-pill muted" id="statsLiveStatePill">空闲</span>
+          <button class="btn btn-soft btn-sm" onclick="refreshTypingStats(true)">刷新统计</button>
+        </div>
+      </div>
+
+      <div class="stats-kpi-grid">
+        <div class="stats-kpi-card accent">
+          <div class="stats-kpi-label">今日输入字数</div>
+          <div class="stats-kpi-value mono"><span id="statsTodayChars">0</span><span class="stats-kpi-unit">字</span></div>
+          <div class="stats-kpi-meta" id="statsTodayCommits">今日上屏 0 次</div>
+        </div>
+        <div class="stats-kpi-card emerald">
+          <div class="stats-kpi-label">实时打字速度</div>
+          <div class="stats-kpi-value mono"><span id="statsLiveCpm">0</span><span class="stats-kpi-unit">字/分</span></div>
+          <div class="stats-kpi-meta" id="statsLiveMeta">基于近 60 秒输入窗口</div>
+        </div>
+        <div class="stats-kpi-card violet">
+          <div class="stats-kpi-label">今日平均速度</div>
+          <div class="stats-kpi-value mono"><span id="statsAvgCpm">0</span><span class="stats-kpi-unit">字/分</span></div>
+          <div class="stats-kpi-meta" id="statsActiveDur">活跃时长 0 秒</div>
+        </div>
+        <div class="stats-kpi-card amber">
+          <div class="stats-kpi-label">今日峰值速度</div>
+          <div class="stats-kpi-value mono"><span id="statsPeakCpm">0</span><span class="stats-kpi-unit">字/分</span></div>
+          <div class="stats-kpi-meta" id="statsTotalSub">累计 0 字</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="card-title">近 14 天输入趋势</div>
+            <div class="stats-card-desc" id="statsTrendSummary">按本地日期汇总全设备输入字数</div>
+          </div>
+          <span class="chip-muted mono" id="statsTrendPeak">单日最高 0 字</span>
+        </div>
+        <div class="stats-chart-wrap" id="statsTrendChart"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="card-title">累计与设备明细</div>
+            <div class="stats-card-desc" id="statsDeviceSummary">共 1 台设备 · 累计上屏 0 次</div>
+          </div>
+          <span class="status-pill ok mono" id="statsAllTotalPill">累计 0 字</span>
+        </div>
+        <div class="stats-device-list" id="statsDeviceList"></div>
+      </div>
+    </section>
+
+    <!-- ==================== 1.6 TOOLBOX OVERVIEW ==================== -->
+    <section class="section" id="tab-toolbox">
+      <div class="section-head-row">
+        <div class="section-kicker">点击任意卡片弹出极简悬浮小窗（点击外部或按 Esc 自动关闭）</div>
+        <button class="link-btn" onclick="switchTab('habits')">设置呼出快捷键 ›</button>
+      </div>
+
+      <div class="cap-grid tb-overview-grid" id="toolboxOverviewGrid"></div>
+
+      <div class="card tb-shortcut-bar">
+        <div class="tb-shortcut-info">
+          <div class="card-title">快捷呼出与管理</div>
+          <div class="card-sub" id="tbShortcutStatusText">未绑定快捷键 · 可在「输入习惯 → 切换快捷键」中设置（全拼空闲态支持单独绑定 V）</div>
+        </div>
+        <div class="tb-shortcut-actions">
+          <button class="btn btn-soft btn-sm" onclick="switchTab('habits')">配置快捷键</button>
+        </div>
+      </div>
+    </section>
+
     <!-- ==================== 2. INPUT HABITS ==================== -->
     <section class="section" id="tab-habits">
       <div class="grid-2">
@@ -301,7 +391,7 @@
             <div class="ft-icon emerald">⚙</div>
             <div class="ft-meta">
               <div class="card-title">打字快切设置</div>
-              <div class="card-sub">打「英 / 中 / 繁 / 简」候选快切</div>
+              <div class="card-sub">打「英/中/繁/简」及「计算器/剪切板/常用语/符号/小工具」快切</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="chkInlineSettingCands" onchange="setInputModeInstant('inline_setting_candidates', this.checked)" />
@@ -385,6 +475,22 @@
               <input type="text" id="scToggleScript" class="sc-input" placeholder="未设置" oninput="setShortcutValue('toggle_script_mode', this.value)" />
               <button class="btn btn-sm" id="recToggleScript" onclick="startShortcutRecord('toggle_script_mode','scToggleScript','recToggleScript')">录制</button>
               <button class="btn btn-sm btn-ghost" onclick="setShortcutValue('toggle_script_mode','',true);renderInputHabits()">清空</button>
+            </div>
+          </div>
+
+          <div class="shortcut-row">
+            <div class="sc-info">
+              <span class="sc-dot" style="background:#10b981"></span>
+              <div>
+                <div class="sc-title">打开小工具菜单</div>
+                <div class="sc-preview" id="scPreviewToolbox"></div>
+                <div id="scToolboxHint" style="font-size:11.5px;color:var(--muted);margin-top:4px;line-height:1.35"></div>
+              </div>
+            </div>
+            <div class="sc-controls">
+              <input type="text" id="scOpenToolbox" class="sc-input" placeholder="未设置" oninput="setShortcutValue('open_toolbox', this.value)" />
+              <button class="btn btn-sm" id="recOpenToolbox" onclick="startShortcutRecord('open_toolbox','scOpenToolbox','recOpenToolbox')">录制</button>
+              <button class="btn btn-sm btn-ghost" onclick="setShortcutValue('open_toolbox','',true);renderInputHabits()">清空</button>
             </div>
           </div>
         </div>

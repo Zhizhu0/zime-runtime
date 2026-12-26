@@ -325,6 +325,7 @@ pub enum ShortcutAction {
     ToggleInputMode,
     TogglePunctuationMode,
     ToggleScriptMode,
+    OpenToolbox,
 }
 
 /// Stateful shortcut matcher with lone-modifier tap tracking and debounce (prevents double firing
@@ -334,6 +335,7 @@ pub struct ShortcutTracker {
     toggle_input: Option<ShortcutSpec>,
     toggle_punctuation: Option<ShortcutSpec>,
     toggle_script: Option<ShortcutSpec>,
+    open_toolbox: Option<ShortcutSpec>,
     armed_modifier: Option<(ModifierKey, Instant)>,
     last_trigger: Option<(ShortcutAction, Instant)>,
 }
@@ -349,6 +351,8 @@ impl ShortcutTracker {
         self.toggle_input = ShortcutSpec::parse(&settings.toggle_input_mode);
         self.toggle_punctuation = ShortcutSpec::parse(&settings.toggle_punctuation_mode);
         self.toggle_script = ShortcutSpec::parse(&settings.toggle_script_mode);
+        self.open_toolbox = ShortcutSpec::parse(&settings.open_toolbox);
+        self.last_trigger = None;
     }
 
     /// True if any configured shortcut is a Ctrl/Alt key combination (lets frontends optimize
@@ -358,6 +362,7 @@ impl ShortcutTracker {
             &self.toggle_input,
             &self.toggle_punctuation,
             &self.toggle_script,
+            &self.open_toolbox,
         ]
         .iter()
         .any(|s| s.as_ref().map(|spec| spec.uses_ctrl_or_alt_combo()).unwrap_or(false))
@@ -368,6 +373,18 @@ impl ShortcutTracker {
         self.armed_modifier = None;
     }
 
+    pub fn open_toolbox_unmodified_char(&self) -> Option<char> {
+        match self.open_toolbox {
+            Some(ShortcutSpec::Combo {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                key: KeyCode::Char(c),
+            }) => Some(c),
+            _ => None,
+        }
+    }
+
     /// Observe a key event (`down == true` on press, `down == false` on release) and return the
     /// triggered `ShortcutAction`, if any.
     pub fn observe_key(
@@ -375,6 +392,19 @@ impl ShortcutTracker {
         key: KeyCode,
         mods: Modifiers,
         down: bool,
+    ) -> Option<ShortcutAction> {
+        self.observe_key_with_policy(key, mods, down, true)
+    }
+
+    /// Same as `observe_key`, but lets `ZimeRuntime` gate unmodified single-letter `open_toolbox`
+    /// bindings (e.g. `v`) so they only trigger while idle in Quanpin mode (never breaking Shuangpin
+    /// or `lvse`/`nv`).
+    pub fn observe_key_with_policy(
+        &mut self,
+        key: KeyCode,
+        mods: Modifiers,
+        down: bool,
+        allow_unmodified_toolbox_char: bool,
     ) -> Option<ShortcutAction> {
         if let Some(mk) = key.as_modifier_key() {
             if down {
@@ -411,12 +441,21 @@ impl ShortcutTracker {
 
         // Check combo shortcuts on key-DOWN
         let matched = [
+            (&self.open_toolbox, ShortcutAction::OpenToolbox),
             (&self.toggle_punctuation, ShortcutAction::TogglePunctuationMode),
             (&self.toggle_script, ShortcutAction::ToggleScriptMode),
             (&self.toggle_input, ShortcutAction::ToggleInputMode),
         ]
         .into_iter()
-        .find_map(|(spec, action)| spec.as_ref().filter(|s| s.matches_combo(key, mods)).map(|_| action));
+        .find_map(|(spec, action)| {
+            if action == ShortcutAction::OpenToolbox
+                && !allow_unmodified_toolbox_char
+                && self.open_toolbox_unmodified_char().is_some()
+            {
+                return None;
+            }
+            spec.as_ref().filter(|s| s.matches_combo(key, mods)).map(|_| action)
+        });
         matched.and_then(|action| self.accept_debounced(action))
     }
 
@@ -428,6 +467,7 @@ impl ShortcutTracker {
 
     fn match_lone_modifier_debounced(&mut self, pressed: ModifierKey) -> Option<ShortcutAction> {
         let matched = [
+            (&self.open_toolbox, ShortcutAction::OpenToolbox),
             (&self.toggle_punctuation, ShortcutAction::TogglePunctuationMode),
             (&self.toggle_script, ShortcutAction::ToggleScriptMode),
             (&self.toggle_input, ShortcutAction::ToggleInputMode),
@@ -486,6 +526,7 @@ mod tests {
             toggle_input_mode: "shift".to_string(),
             toggle_punctuation_mode: "ctrl".to_string(),
             toggle_script_mode: "ctrl+shift+f".to_string(),
+            open_toolbox: String::new(),
         };
         let mut tracker = ShortcutTracker::from_settings(&settings);
         assert!(tracker.wants_ctrl_alt_combos());

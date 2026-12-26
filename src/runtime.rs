@@ -2,8 +2,8 @@ use crate::config::{InputSettings, Phase3AiSettings, PunctuationMode, RuntimeCon
 use crate::context_manager::ContextManager;
 use crate::events::{self, BusEvent};
 use crate::feedback::{
-    CommitFeedbackTracker, HardExampleSnapshot, PendingCommit, ReadyCommit, RetypeResolution,
-    RetypeSkipReason,
+    BackspaceOutcome, CommitFeedbackTracker, HardExampleSnapshot, PendingCommit, ReadyCommit,
+    RetypeResolution, RetypeSkipReason,
 };
 use crate::loader::{AssetLoader, EmojiFilesStamp, LoadedAssets};
 use crate::logger::log_line;
@@ -13,6 +13,7 @@ use crate::phase3_ai::{
     Phase3NlmEngine,
 };
 use crate::shortcuts::{KeyCode, ModifierKey, Modifiers, ShortcutAction, ShortcutTracker};
+use crate::toolbox::{CalcHistoryItem, QuickPhrase, ToolboxSnapshot, ToolboxStore, ToolboxTab};
 use crate::typing_stats::{TypingStatsSnapshot, TypingStatsStore};
 use crate::user_store::UserProfileManager;
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,11 @@ pub enum CandidateAction {
     SetPunctuationChinese,
     SetScriptTraditional,
     SetScriptSimplified,
+    OpenToolboxMenu,
+    OpenToolboxCalc,
+    OpenToolboxClipboard,
+    OpenToolboxPhrases,
+    OpenToolboxSymbols,
 }
 
 impl CandidateAction {
@@ -50,6 +56,32 @@ impl CandidateAction {
             Self::SetPunctuationChinese => "⚙ 切换为中文符号",
             Self::SetScriptTraditional => "⚙ 切换为繁体输出",
             Self::SetScriptSimplified => "⚙ 切换为简体输出",
+            Self::OpenToolboxMenu => "🧰 打开小工具",
+            Self::OpenToolboxCalc => "🧮 打开计算器",
+            Self::OpenToolboxClipboard => "📋 打开剪切板",
+            Self::OpenToolboxPhrases => "💬 打开常用语",
+            Self::OpenToolboxSymbols => "🔣 打开符号",
+        }
+    }
+
+    pub fn is_toolbox_action(self) -> bool {
+        matches!(
+            self,
+            Self::OpenToolboxMenu
+                | Self::OpenToolboxCalc
+                | Self::OpenToolboxClipboard
+                | Self::OpenToolboxPhrases
+                | Self::OpenToolboxSymbols
+        )
+    }
+
+    pub fn toolbox_tab(self) -> Option<ToolboxTab> {
+        match self {
+            Self::OpenToolboxCalc => Some(ToolboxTab::Calc),
+            Self::OpenToolboxClipboard => Some(ToolboxTab::Clipboard),
+            Self::OpenToolboxPhrases => Some(ToolboxTab::Phrases),
+            Self::OpenToolboxSymbols => Some(ToolboxTab::Symbols),
+            _ => None,
         }
     }
 }
@@ -111,6 +143,7 @@ pub struct RuntimeTouch {
 pub enum RuntimeEvent {
     CandidateChanged,
     OpenSettings,
+    OpenToolbox(ToolboxTab),
     ToggleSoftKeyboard,
     ShowContextMenu(i32, i32),
     ConfigChanged,
@@ -205,6 +238,10 @@ pub struct ZimeRuntime {
     /// Records the last idle passthrough key handled in `test_key` so Chromium/Electron hosts
     /// that also invoke `process_key` on uneaten keys do not double-apply Backspace/char pushes.
     last_test_passthrough_key: Option<KeyCode>,
+    /// Tracks a non-modifier shortcut key already executed in `test_key` (e.g. `v` for Toolbox)
+    /// so the paired TSF `OnKeyDown` (`process_key`) does not close the newly opened menu or feed
+    /// the key into pinyin composition.
+    pending_swallow_shortcut_key: Option<KeyCode>,
     /// Cross-sentence sliding window of the latest ~50 committed characters (preserved across
     /// idle `Enter` sends in chat apps and focus bounces; expires after `RECENT_COMMITTED_TTL`).
     recent_committed: String,
@@ -220,6 +257,9 @@ pub struct ZimeRuntime {
     pending_hard_snapshot: Option<HardExampleSnapshot>,
     feedback: CommitFeedbackTracker,
     typing_stats: TypingStatsStore,
+    toolbox: ToolboxStore,
+    toolbox_menu_active: bool,
+    toolbox_menu_selected: usize,
 }
 
 impl ZimeRuntime {
@@ -370,6 +410,7 @@ impl ZimeRuntime {
             context_mgr.set_emoji_mapper(Some(Arc::new(pre.assets.emoji_mapper.clone())));
         }
         let typing_stats = TypingStatsStore::load_or_create(&app_root);
+        let toolbox = ToolboxStore::load_or_create(&app_root);
         let nlm_engine = Phase3NlmEngine::new(
             app_root.clone(),
             packs_root.clone(),
@@ -402,6 +443,7 @@ impl ZimeRuntime {
             immediate_left_tail: String::new(),
             last_input_was_digit: false,
             last_test_passthrough_key: None,
+            pending_swallow_shortcut_key: None,
             recent_committed: String::new(),
             last_commit_time: None,
             active_right_context: String::new(),
@@ -415,6 +457,9 @@ impl ZimeRuntime {
             pending_hard_snapshot: None,
             feedback: CommitFeedbackTracker::new(),
             typing_stats,
+            toolbox,
+            toolbox_menu_active: false,
+            toolbox_menu_selected: 0,
         }
     }
 
@@ -436,6 +481,7 @@ impl ZimeRuntime {
         });
         self.user_store = pre.user_store;
         self.shortcuts.update_settings(&self.config.input.shortcuts);
+        self.log_toolbox_shortcut_state("boot");
         self.nlm_engine.reconfigure(self.config.ai.clone());
         self.loading = false;
         self.loading_raw.clear();
@@ -571,7 +617,33 @@ impl ZimeRuntime {
     }
 
     pub fn is_composing(&self) -> bool {
-        self.comp.is_active() || (self.loading && !self.loading_raw.is_empty())
+        self.comp.is_active()
+            || self.toolbox_menu_active
+            || (self.loading && !self.loading_raw.is_empty())
+    }
+
+    pub fn is_toolbox_menu_active(&self) -> bool {
+        self.toolbox_menu_active
+    }
+
+    pub fn is_shuangpin_active(&self) -> bool {
+        self.config.engine.channels.shuangpin.enabled && self.engine.sp_decoder().is_active()
+    }
+
+    pub fn is_quanpin_mode(&self) -> bool {
+        !self.is_shuangpin_active() && self.config.engine.channels.quanpin.enabled
+    }
+
+    pub fn open_toolbox_shortcut_spec(&self) -> Option<crate::shortcuts::ShortcutSpec> {
+        crate::shortcuts::ShortcutSpec::parse(&self.config.input.shortcuts.open_toolbox)
+    }
+
+    pub fn handle_external_open_toolbox_shortcut(&mut self) {
+        if self.toolbox_menu_active {
+            self.close_toolbox_menu();
+        } else {
+            self.open_toolbox_menu();
+        }
     }
 
     pub fn wants_ctrl_alt_combos(&self) -> bool {
@@ -743,7 +815,7 @@ impl ZimeRuntime {
         self.dispatch_nlm_async();
     }
 
-    fn apply_ready_commits_batch(&mut self, ready: Vec<ReadyCommit>) {
+    fn apply_ready_commits_batch(&mut self, ready: Vec<ReadyCommit>, autosave: bool) {
         if ready.is_empty() {
             return;
         }
@@ -770,15 +842,84 @@ impl ZimeRuntime {
             );
         }
         self.user_store.rebuild_view(self.engine.lexicon());
-        for _ in 0..n.saturating_sub(1) {
-            self.user_store.bump_dirty_count(1);
+        if autosave {
+            for _ in 0..n.saturating_sub(1) {
+                self.user_store.bump_dirty_count(1);
+            }
+            self.user_store.autosave_if_due();
         }
-        self.user_store.autosave_if_due();
     }
 
+    /// Re-materialize surviving speculative `PendingCommit` entries on top of the confirmed baseline
+    /// after an idle `Backspace` removes or trims a trailing commit.
+    fn sync_speculative_pending_view(&mut self) {
+        if self.feedback.is_pending_empty() {
+            self.user_store.discard_checkpoint();
+            self.feedback.clear_tail_trim_flag();
+            return;
+        }
+        self.user_store.restore_checkpoint_keep();
+        let preview = self.feedback.pending_ready_preview();
+        self.apply_ready_commits_batch(preview, false);
+    }
+
+    /// Confirm buffered pending commits into the persistent baseline.
+    /// Fast path: when no tail trimming happened, promotes the already-live memory state in O(1).
     fn flush_feedback_commits(&mut self, force_all: bool) {
         let ready = self.feedback.drain_ready(Instant::now(), force_all);
-        self.apply_ready_commits_batch(ready);
+        if force_all && self.feedback.is_pending_empty() {
+            if self.user_store.has_checkpoint() {
+                if !self.feedback.had_tail_trim() {
+                    self.user_store.promote_checkpoint();
+                    if !ready.is_empty() {
+                        for _ in 0..ready.len().saturating_sub(1) {
+                            self.user_store.bump_dirty_count(1);
+                        }
+                        self.user_store.autosave_if_due();
+                    }
+                } else {
+                    self.user_store.restore_checkpoint_keep();
+                    self.user_store.promote_checkpoint();
+                    self.apply_ready_commits_batch(ready, true);
+                }
+            } else {
+                self.apply_ready_commits_batch(ready, true);
+            }
+            self.feedback.clear_tail_trim_flag();
+            return;
+        }
+        if ready.is_empty() {
+            return;
+        }
+        self.user_store.restore_checkpoint_keep();
+        self.user_store.promote_checkpoint();
+        self.apply_ready_commits_batch(ready, true);
+        if !self.feedback.is_pending_empty() {
+            self.user_store.begin_or_keep_checkpoint();
+            let preview = self.feedback.pending_ready_preview();
+            self.apply_ready_commits_batch(preview, false);
+        } else {
+            self.feedback.clear_tail_trim_flag();
+        }
+    }
+
+    fn apply_confirmed_demote(&mut self, raw: &str, deleted_word: &str) {
+        if self.user_store.has_checkpoint() {
+            self.user_store.restore_checkpoint_keep();
+            self.user_store.promote_checkpoint();
+            self.user_store
+                .demote_rejected_top1(&self.engine, raw, deleted_word);
+            self.user_store.autosave_if_due();
+            if !self.feedback.is_pending_empty() {
+                self.user_store.begin_or_keep_checkpoint();
+                let preview = self.feedback.pending_ready_preview();
+                self.apply_ready_commits_batch(preview, false);
+            }
+        } else {
+            self.user_store
+                .demote_rejected_top1(&self.engine, raw, deleted_word);
+            self.user_store.autosave_if_due();
+        }
     }
 
     fn handle_retype_resolution(&mut self, res: RetypeResolution) {
@@ -786,9 +927,7 @@ impl ZimeRuntime {
             RetypeResolution::Matched(m) => {
                 if let Some((raw, deleted_word)) = m.demote_deleted_word {
                     if !deleted_word.is_empty() && deleted_word != m.target {
-                        self.user_store
-                            .demote_rejected_top1(&self.engine, &raw, &deleted_word);
-                        self.user_store.autosave_if_due();
+                        self.apply_confirmed_demote(&raw, &deleted_word);
                     }
                 }
                 if self.config.ai.collect_hard_examples {
@@ -873,7 +1012,26 @@ impl ZimeRuntime {
         let (ready, retype_res) =
             self.feedback
                 .push_commit(entry, self.engine.layout(), Instant::now());
-        self.apply_ready_commits_batch(ready);
+        if !ready.is_empty() {
+            // Confirm aged-out / overflow entries into the persistent baseline,
+            // then immediately layer surviving pending entries (including the new one) in memory.
+            self.user_store.restore_checkpoint_keep();
+            self.user_store.promote_checkpoint();
+            self.apply_ready_commits_batch(ready, true);
+            self.feedback.clear_tail_trim_flag();
+            if !self.feedback.is_pending_empty() {
+                self.user_store.begin_or_keep_checkpoint();
+                let preview = self.feedback.pending_ready_preview();
+                self.apply_ready_commits_batch(preview, false);
+            }
+        } else {
+            // Speculative memory-first path: materialize immediately without persisting to disk,
+            // so repeated typing learns instantaneously while Backspace can still undo cleanly.
+            self.user_store.begin_or_keep_checkpoint();
+            if let Some(rc) = self.feedback.last_pending_ready_preview() {
+                self.apply_ready_commits_batch(vec![rc], false);
+            }
+        }
         if let Some(res) = retype_res {
             self.handle_retype_resolution(res);
         }
@@ -1112,6 +1270,11 @@ impl ZimeRuntime {
         let mut inserted_punct_zh = false;
         let mut inserted_trad = false;
         let mut inserted_simp = false;
+        let mut inserted_tb_menu = false;
+        let mut inserted_tb_calc = false;
+        let mut inserted_tb_clip = false;
+        let mut inserted_tb_phrases = false;
+        let mut inserted_tb_symbols = false;
 
         for (idx, cand) in all.iter().enumerate() {
             self.display_entries.push(DisplayEntry::Normal(idx));
@@ -1145,6 +1308,31 @@ impl ZimeRuntime {
                         self.display_entries
                             .push(DisplayEntry::Command(CandidateAction::SetScriptSimplified));
                         inserted_simp = true;
+                    }
+                    "小工具" if !inserted_tb_menu => {
+                        self.display_entries
+                            .push(DisplayEntry::Command(CandidateAction::OpenToolboxMenu));
+                        inserted_tb_menu = true;
+                    }
+                    "计算器" if !inserted_tb_calc => {
+                        self.display_entries
+                            .push(DisplayEntry::Command(CandidateAction::OpenToolboxCalc));
+                        inserted_tb_calc = true;
+                    }
+                    "剪切板" | "剪贴板" if !inserted_tb_clip => {
+                        self.display_entries
+                            .push(DisplayEntry::Command(CandidateAction::OpenToolboxClipboard));
+                        inserted_tb_clip = true;
+                    }
+                    "常用语" if !inserted_tb_phrases => {
+                        self.display_entries
+                            .push(DisplayEntry::Command(CandidateAction::OpenToolboxPhrases));
+                        inserted_tb_phrases = true;
+                    }
+                    "符号" if !inserted_tb_symbols => {
+                        self.display_entries
+                            .push(DisplayEntry::Command(CandidateAction::OpenToolboxSymbols));
+                        inserted_tb_symbols = true;
                     }
                     _ => {}
                 }
@@ -1242,6 +1430,43 @@ impl ZimeRuntime {
             };
         }
 
+        if self.toolbox_menu_active {
+            let candidates = ToolboxTab::ALL
+                .iter()
+                .map(|tab| {
+                    let action = match tab {
+                        ToolboxTab::Calc => CandidateAction::OpenToolboxCalc,
+                        ToolboxTab::Clipboard => CandidateAction::OpenToolboxClipboard,
+                        ToolboxTab::Phrases => CandidateAction::OpenToolboxPhrases,
+                        ToolboxTab::Symbols => CandidateAction::OpenToolboxSymbols,
+                    };
+                    UiCandidate {
+                        text: String::new(),
+                        display_text: Some(tab.label().to_string()),
+                        score: 0.0,
+                        kind: "工具".to_string(),
+                        segments: Vec::new(),
+                        action: Some(action),
+                    }
+                })
+                .collect();
+            return CandidateViewState {
+                visible: true,
+                preedit: "小工具".to_string(),
+                committed_prefix: String::new(),
+                remaining_raw: String::new(),
+                candidates,
+                selected_in_page: self.toolbox_menu_selected.min(ToolboxTab::ALL.len() - 1),
+                page: 0,
+                total_pages: 1,
+                single_char_only: false,
+                passthrough: self.passthrough,
+                mode_badge: "🧰".to_string(),
+                caret: self.caret,
+                ai_suggestion: None,
+            };
+        }
+
         if !self.comp.is_active() {
             return CandidateViewState {
                 visible: false,
@@ -1314,7 +1539,11 @@ impl ZimeRuntime {
                     text: String::new(),
                     display_text: Some(action.display_label().to_string()),
                     score: 0.0,
-                    kind: "设置".to_string(),
+                    kind: if action.is_toolbox_action() {
+                        "工具".to_string()
+                    } else {
+                        "设置".to_string()
+                    },
                     segments: Vec::new(),
                     action: Some(*action),
                 }),
@@ -1374,7 +1603,9 @@ impl ZimeRuntime {
     }
 
     pub fn on_focus_out(&mut self) {
+        self.toolbox_menu_active = false;
         self.shortcuts.disarm_modifier();
+        self.pending_swallow_shortcut_key = None;
         self.flush_feedback_commits(true);
         if self.comp.is_active() {
             self.log_comp_interrupt("focus_out");
@@ -1390,7 +1621,9 @@ impl ZimeRuntime {
     }
 
     pub fn on_reset(&mut self) {
+        self.toolbox_menu_active = false;
         self.shortcuts.disarm_modifier();
+        self.pending_swallow_shortcut_key = None;
         self.flush_feedback_commits(true);
         if self.comp.is_active() {
             self.log_comp_interrupt("reset");
@@ -1793,11 +2026,19 @@ impl ZimeRuntime {
                 self.toggle_script_mode();
                 None
             }
+            ShortcutAction::OpenToolbox => {
+                if self.toolbox_menu_active {
+                    self.close_toolbox_menu();
+                } else {
+                    self.open_toolbox_menu();
+                }
+                None
+            }
         };
         KeyOutcome {
             eaten: eat,
             commit,
-            preedit: if self.comp.is_active() {
+            preedit: if self.toolbox_menu_active || self.comp.is_active() {
                 Some(self.view_state().preedit)
             } else {
                 None
@@ -1808,7 +2049,62 @@ impl ZimeRuntime {
         }
     }
 
+    pub fn open_toolbox_menu(&mut self) {
+        if self.comp.is_active() {
+            self.clear_composition();
+        }
+        self.passthrough = false;
+        self.toolbox_menu_active = true;
+        self.toolbox_menu_selected = 0;
+        log_line("TOOLBOX", "menu opened");
+        self.emit(RuntimeEvent::CandidateChanged);
+    }
+
+    pub fn close_toolbox_menu(&mut self) {
+        if self.toolbox_menu_active {
+            self.toolbox_menu_active = false;
+            self.toolbox_menu_selected = 0;
+            log_line("TOOLBOX", "menu closed");
+            self.emit(RuntimeEvent::CandidateChanged);
+        }
+    }
+
+    fn log_toolbox_shortcut_state(&self, reason: &str) {
+        let raw = self.config.input.shortcuts.open_toolbox.trim();
+        if raw.is_empty() {
+            return;
+        }
+        let unmod = self.shortcuts.open_toolbox_unmodified_char();
+        log_line(
+            "TOOLBOX",
+            &format!(
+                "shortcut[{}] open_toolbox='{}' unmod_char={:?} shuangpin_active={} quanpin_mode={}",
+                reason,
+                raw,
+                unmod,
+                self.is_shuangpin_active(),
+                self.is_quanpin_mode()
+            ),
+        );
+    }
+
     fn execute_candidate_action(&mut self, action: CandidateAction) {
+        if action == CandidateAction::OpenToolboxMenu {
+            self.clear_composition();
+            self.open_toolbox_menu();
+            return;
+        }
+        if let Some(tab) = action.toolbox_tab() {
+            self.toolbox_menu_active = false;
+            self.toolbox_menu_selected = 0;
+            if self.comp.is_active() {
+                self.clear_composition();
+            } else {
+                self.emit(RuntimeEvent::CandidateChanged);
+            }
+            self.emit(RuntimeEvent::OpenToolbox(tab));
+            return;
+        }
         match action {
             CandidateAction::SetPunctuationEnglish => {
                 self.set_punctuation_mode(PunctuationMode::English);
@@ -1822,6 +2118,7 @@ impl ZimeRuntime {
             CandidateAction::SetScriptSimplified => {
                 self.set_script_mode(ScriptMode::Simplified);
             }
+            _ => {}
         }
         if self.comp.is_active() {
             self.log_comp_interrupt(&format!("candidate_action({:?})", action));
@@ -2088,7 +2385,9 @@ impl ZimeRuntime {
                     self.recent_committed.pop();
                 }
             }
-            self.feedback.on_idle_backspace(Instant::now());
+            if self.feedback.on_idle_backspace_outcome(Instant::now()) != BackspaceOutcome::None {
+                self.sync_speculative_pending_view();
+            }
             self.immediate_left_tail.pop();
             self.last_input_was_digit = false;
             self.rollback_paired_punct_on_backspace();
@@ -2137,11 +2436,123 @@ impl ZimeRuntime {
         mods: Modifiers,
         down: bool,
     ) -> KeyOutcome {
+        self.test_key_with_repeat(key, ch_str, mods, down, false)
+    }
+
+    /// Single source of truth for unmodified single-letter `open_toolbox` shortcuts (e.g. `v`).
+    /// Runs from BOTH `test_key_with_repeat` and `process_key_with_repeat` because Chromium, Edge,
+    /// Electron, and WinUI 3 (Win11 Notepad) may invoke `OnKeyDown` directly without `OnTestKeyDown`.
+    fn try_handle_unmod_toolbox_shortcut(
+        &mut self,
+        key: KeyCode,
+        mods: Modifiers,
+        repeat: bool,
+        from_test_key: bool,
+    ) -> Option<KeyOutcome> {
+        if mods.ctrl || mods.alt || mods.shift {
+            return None;
+        }
+        let tb_char = self.shortcuts.open_toolbox_unmodified_char()?;
+        if key != KeyCode::Char(tb_char) {
+            return None;
+        }
+
+        let via = if from_test_key {
+            "test_key"
+        } else {
+            "process_key"
+        };
+
+        if self.toolbox_menu_active {
+            if from_test_key {
+                self.pending_swallow_shortcut_key = Some(key);
+            }
+            if !repeat {
+                log_line("TOOLBOX", &format!("toggle close '{}' via {}", tb_char, via));
+                self.close_toolbox_menu();
+            }
+            return Some(KeyOutcome {
+                eaten: true,
+                commit: None,
+                preedit: if self.toolbox_menu_active {
+                    Some(self.view_state().preedit)
+                } else {
+                    None
+                },
+                passthrough: self.passthrough,
+                wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+                mode_changed: !repeat,
+            });
+        }
+
+        if self.comp.is_active() || self.passthrough || !self.is_quanpin_mode() {
+            return None;
+        }
+
+        if from_test_key {
+            self.pending_swallow_shortcut_key = Some(key);
+        }
+        if repeat {
+            return Some(KeyOutcome {
+                eaten: true,
+                passthrough: self.passthrough,
+                wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+                ..KeyOutcome::default()
+            });
+        }
+
+        self.shortcuts.disarm_modifier();
+        log_line("TOOLBOX", &format!("trigger open '{}' via {}", tb_char, via));
+        self.open_toolbox_menu();
+        Some(KeyOutcome {
+            eaten: true,
+            commit: None,
+            preedit: Some(self.view_state().preedit),
+            passthrough: self.passthrough,
+            wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+            mode_changed: true,
+        })
+    }
+
+    /// Same as `test_key`, with explicit OS auto-repeat awareness so holding an unmodified
+    /// single-key toolbox shortcut (e.g. `v` in Quanpin mode) never flickers or falls into pinyin.
+    pub fn test_key_with_repeat(
+        &mut self,
+        key: KeyCode,
+        ch_str: &str,
+        mods: Modifiers,
+        down: bool,
+        repeat: bool,
+    ) -> KeyOutcome {
         self.touch_activity();
 
-        // Check configured shortcuts (lone modifier taps on UP, combo shortcuts on DOWN)
-        if let Some(action) = self.shortcuts.observe_key(key, mods, down) {
+        if down && key.as_modifier_key().is_none() {
+            self.pending_swallow_shortcut_key = None;
+        }
+
+        if down {
+            if let Some(outcome) = self.try_handle_unmod_toolbox_shortcut(key, mods, repeat, true) {
+                return outcome;
+            }
+        }
+
+        if let Some(action) = self
+            .shortcuts
+            .observe_key_with_policy(key, mods, down, false)
+        {
+            if repeat && action == ShortcutAction::OpenToolbox {
+                self.pending_swallow_shortcut_key = Some(key);
+                return KeyOutcome {
+                    eaten: true,
+                    passthrough: self.passthrough,
+                    wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+                    ..KeyOutcome::default()
+                };
+            }
             let eat = key.as_modifier_key().is_none();
+            if eat {
+                self.pending_swallow_shortcut_key = Some(key);
+            }
             return self.execute_shortcut_action(action, eat);
         }
 
@@ -2195,6 +2606,21 @@ impl ZimeRuntime {
         }
         if !self.is_ready_for_input() {
             return false;
+        }
+
+        if self.toolbox_menu_active {
+            match key {
+                KeyCode::Digit(1..=4) if !mods.shift => return true,
+                KeyCode::Space
+                | KeyCode::Enter
+                | KeyCode::Escape
+                | KeyCode::Backspace
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Up
+                | KeyCode::Down => return true,
+                _ => {}
+            }
         }
 
         let composing = self.comp.is_active();
@@ -2280,6 +2706,19 @@ impl ZimeRuntime {
 
     /// Phase 2: Process an eaten key press and return commit/preedit updates.
     pub fn process_key(&mut self, key: KeyCode, ch_str: &str, mods: Modifiers) -> KeyOutcome {
+        self.process_key_with_repeat(key, ch_str, mods, false)
+    }
+
+    /// Same as `process_key`, with explicit OS auto-repeat awareness so unmodified single-key
+    /// toolbox shortcuts (e.g. `v` in Quanpin mode) also work reliably in TSF hosts that skip
+    /// `OnTestKeyDown` (Chromium, Edge, Electron, Win11 Notepad / WinUI 3).
+    pub fn process_key_with_repeat(
+        &mut self,
+        key: KeyCode,
+        ch_str: &str,
+        mods: Modifiers,
+        repeat: bool,
+    ) -> KeyOutcome {
         self.touch_activity();
 
         if self.passthrough || mods.ctrl || mods.alt {
@@ -2289,6 +2728,29 @@ impl ZimeRuntime {
                 wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
                 ..KeyOutcome::default()
             };
+        }
+
+        // Swallow the paired `OnKeyDown` for a non-modifier shortcut already handled in `test_key`
+        // (e.g. lone `v` opening the Toolbox menu in Quanpin mode).
+        if self.pending_swallow_shortcut_key.take() == Some(key) {
+            return KeyOutcome {
+                eaten: true,
+                commit: None,
+                preedit: if self.toolbox_menu_active || self.comp.is_active() {
+                    Some(self.view_state().preedit)
+                } else {
+                    None
+                },
+                passthrough: self.passthrough,
+                wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+                mode_changed: true,
+            };
+        }
+
+        // Handle unmodified single-letter `open_toolbox` shortcut directly when the host skipped
+        // `OnTestKeyDown` and invoked `OnKeyDown` straight away (Edge/Chromium/Electron/WinUI 3).
+        if let Some(outcome) = self.try_handle_unmod_toolbox_shortcut(key, mods, repeat, false) {
+            return outcome;
         }
 
         // CRITICAL: TSF hosts (especially Chromium/Electron/WorkBuddy/WinUI) may invoke
@@ -2321,6 +2783,53 @@ impl ZimeRuntime {
             };
         }
 
+        if self.toolbox_menu_active {
+            let count = ToolboxTab::ALL.len();
+            match key {
+                KeyCode::Digit(d @ 1..=4) if !mods.shift => {
+                    return self.select_page_slot((d - 1) as usize);
+                }
+                KeyCode::Space | KeyCode::Enter => {
+                    return self.select_page_slot(self.toolbox_menu_selected);
+                }
+                KeyCode::Escape | KeyCode::Backspace => {
+                    self.close_toolbox_menu();
+                    return KeyOutcome {
+                        eaten: true,
+                        passthrough: self.passthrough,
+                        wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+                        ..KeyOutcome::default()
+                    };
+                }
+                KeyCode::Left | KeyCode::Up => {
+                    self.toolbox_menu_selected = (self.toolbox_menu_selected + count - 1) % count;
+                    self.emit(RuntimeEvent::CandidateChanged);
+                    return KeyOutcome {
+                        eaten: true,
+                        preedit: Some("小工具".to_string()),
+                        passthrough: self.passthrough,
+                        wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+                        ..KeyOutcome::default()
+                    };
+                }
+                KeyCode::Right | KeyCode::Down => {
+                    self.toolbox_menu_selected = (self.toolbox_menu_selected + 1) % count;
+                    self.emit(RuntimeEvent::CandidateChanged);
+                    return KeyOutcome {
+                        eaten: true,
+                        preedit: Some("小工具".to_string()),
+                        passthrough: self.passthrough,
+                        wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+                        ..KeyOutcome::default()
+                    };
+                }
+                _ => {
+                    // Typing letters seamlessly exits the toolbox menu into normal input.
+                    self.close_toolbox_menu();
+                }
+            }
+        }
+
         // T9 Numpad key-group support
         if let Some(d) = self.t9_numpad_digit(key) {
             let tok = InputToken::PhysicalKey {
@@ -2343,6 +2852,7 @@ impl ZimeRuntime {
                     let committed_out = self.convert_output_script(&committed_simp);
                     let final_text = format!("{}{}", committed_out, raw_tail);
                     if committed_simp.is_empty() && raw_tail.len() >= 2 {
+                        self.flush_feedback_commits(true);
                         self.user_store
                             .record_raw_english(&self.engine, &raw_tail, &self.rolling_left);
                         self.user_store.autosave_if_due();
@@ -2627,6 +3137,7 @@ impl ZimeRuntime {
                     let mut segs = self.comp.committed_segments().to_vec();
                     segs.extend(cand.segments.iter().cloned());
                     let simp_text: String = segs.iter().map(|s| s.text.as_str()).collect();
+                    self.flush_feedback_commits(true);
                     let left_opt = if self.rolling_left.is_empty() {
                         None
                     } else {
@@ -2645,6 +3156,7 @@ impl ZimeRuntime {
             let mut segs = self.comp.committed_segments().to_vec();
             segs.extend(first.segments.iter().cloned());
             let simp_text: String = segs.iter().map(|s| s.text.as_str()).collect();
+            self.flush_feedback_commits(true);
             let left_opt = if self.rolling_left.is_empty() {
                 None
             } else {
@@ -2666,6 +3178,29 @@ impl ZimeRuntime {
     }
 
     pub fn select_page_slot(&mut self, slot_in_page: usize) -> KeyOutcome {
+        if self.toolbox_menu_active {
+            if let Some(&tab) = ToolboxTab::ALL.get(slot_in_page) {
+                self.toolbox_menu_active = false;
+                self.toolbox_menu_selected = 0;
+                self.emit(RuntimeEvent::CandidateChanged);
+                self.emit(RuntimeEvent::OpenToolbox(tab));
+                return KeyOutcome {
+                    eaten: true,
+                    commit: None,
+                    preedit: None,
+                    passthrough: self.passthrough,
+                    wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+                    mode_changed: true,
+                };
+            }
+            return KeyOutcome {
+                eaten: true,
+                preedit: Some("小工具".to_string()),
+                passthrough: self.passthrough,
+                wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
+                ..KeyOutcome::default()
+            };
+        }
         let global_idx = self.page * PAGE_SIZE + slot_in_page;
         self.select_global_entry(global_idx)
     }
@@ -2940,6 +3475,69 @@ impl ZimeRuntime {
         self.typing_stats.snapshot()
     }
 
+    // ---- Toolbox API ----
+
+    pub fn toolbox_snapshot(&self) -> ToolboxSnapshot {
+        self.toolbox.snapshot()
+    }
+
+    pub fn push_clipboard_text(&mut self, text: &str) -> bool {
+        self.toolbox.push_clipboard(text)
+    }
+
+    pub fn push_clipboard_image(
+        &mut self,
+        png_bytes: &[u8],
+        width: u32,
+        height: u32,
+        hash_hex: &str,
+    ) -> bool {
+        self.toolbox
+            .push_clipboard_image(png_bytes, width, height, hash_hex)
+    }
+
+    pub fn clipboard_image_path(&self, file_name: &str) -> PathBuf {
+        self.toolbox.clipboard_image_path(file_name)
+    }
+
+    pub fn toolbox_eval_calc(
+        &mut self,
+        expr: &str,
+        record_history: bool,
+    ) -> Result<CalcHistoryItem, String> {
+        self.toolbox.eval_and_record(expr, record_history)
+    }
+
+    pub fn toolbox_clear_calc_history(&mut self) {
+        self.toolbox.clear_calc_history();
+    }
+
+    pub fn toolbox_toggle_clipboard_pin(&mut self, id: u64) -> bool {
+        self.toolbox.toggle_clipboard_pin(id)
+    }
+
+    pub fn toolbox_delete_clipboard_item(&mut self, id: u64) -> bool {
+        self.toolbox.delete_clipboard_item(id)
+    }
+
+    pub fn toolbox_clear_clipboard(&mut self, include_pinned: bool) {
+        self.toolbox.clear_clipboard(include_pinned);
+    }
+
+    pub fn toolbox_upsert_phrase(
+        &mut self,
+        id: Option<u64>,
+        title: &str,
+        content: &str,
+        category: &str,
+    ) -> Result<QuickPhrase, String> {
+        self.toolbox.upsert_phrase(id, title, content, category)
+    }
+
+    pub fn toolbox_delete_phrase(&mut self, id: u64) -> Result<bool, String> {
+        self.toolbox.delete_phrase(id)
+    }
+
     // ---- Touch / Soft-Keyboard Decoding ----
 
     pub fn push_soft_touch(&mut self, touch: RuntimeTouch) -> KeyOutcome {
@@ -3120,6 +3718,7 @@ impl ZimeRuntime {
         }
         self.shortcuts.update_settings(&new_config.input.shortcuts);
         self.config = new_config;
+        self.log_toolbox_shortcut_state("config_updated");
 
         if self.comp.is_active() {
             self.refresh_composition();
@@ -3188,6 +3787,7 @@ impl ZimeRuntime {
         self.user_store = user_store;
         self.shortcuts.update_settings(&new_config.input.shortcuts);
         self.config = new_config;
+        self.log_toolbox_shortcut_state("config_updated");
 
         if self.comp.is_active() {
             self.refresh_composition();
@@ -3220,9 +3820,14 @@ impl ZimeRuntime {
         let new_cfg_path = target.join("config").join("zime_config.json");
         let _ = std::fs::create_dir_all(&new_packs);
 
+        let _ = self.typing_stats.flush();
+
         self.app_root = target;
         self.packs_root = new_packs;
         self.config_path = new_cfg_path;
+        self.typing_stats = TypingStatsStore::load_or_create(&self.app_root);
+        self.toolbox.rebind_data_dir(&self.app_root);
+        crate::logger::rebind_logger(&self.app_root);
 
         let next_cfg =
             Self::read_or_default_config(&self.app_root, &self.packs_root, &self.config_path);
@@ -3745,6 +4350,7 @@ impl ZimeRuntime {
     // ---- User Profile & Dictionary API ----
 
     pub fn add_user_zh_word(&mut self, word: &str, pinyin: &str) -> Result<(), String> {
+        self.flush_feedback_commits(true);
         self.user_store
             .add_zh_word(word, pinyin, self.engine.lexicon())?;
         let _ = self.user_store.save_if_persistent();
@@ -3752,12 +4358,14 @@ impl ZimeRuntime {
     }
 
     pub fn add_user_en_word(&mut self, word: &str) -> Result<(), String> {
+        self.flush_feedback_commits(true);
         self.user_store.add_en_word(word, self.engine.lexicon());
         let _ = self.user_store.save_if_persistent();
         Ok(())
     }
 
     pub fn reset_user_profile(&mut self) -> Result<(), String> {
+        self.feedback.clear_all();
         self.user_store.reset(self.engine.lexicon());
         Ok(())
     }
@@ -4729,6 +5337,252 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_speculative_memory_learning_immediate_visibility_undo_and_safe_persist() {
+        let mut rt = make_test_runtime();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zime_speculative_learn_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let profile_path = tmp_dir.join("user_profile.json");
+        let _ = rt.user_store.switch_profile(
+            profile_path.clone(),
+            rt.config.engine.user_model.half_life_hours,
+            false,
+            rt.engine.lexicon(),
+        );
+
+        // 1. Commit `yk` / `nihc`: immediately visible in memory (no 12s wait, no Enter, no focus_out)...
+        for ch in "nihc".chars() {
+            rt.process_key(KeyCode::Char(ch), &ch.to_string(), Modifiers::default());
+        }
+        let out = rt.select_global_entry(0);
+        let committed = out.commit.expect("expected commit");
+        assert!(
+            !rt.user_store.profile().unigrams.is_empty(),
+            "committed segments must immediately take effect in memory"
+        );
+        let initial_uni_keys: Vec<String> = rt
+            .user_store
+            .profile()
+            .unigrams
+            .keys()
+            .cloned()
+            .collect();
+        let initial_cp_keys: Vec<String> = rt
+            .user_store
+            .profile()
+            .code_prefs
+            .keys()
+            .cloned()
+            .collect();
+        assert!(
+            rt.user_store.has_checkpoint(),
+            "active confirmed checkpoint must protect disk persistence"
+        );
+        assert!(!rt.feedback.is_pending_empty());
+
+        // ...yet NOT persisted to disk even if save_if_persistent() is called while unconfirmed!
+        let _ = rt.user_store.save_if_persistent();
+        let saved_before = std::fs::read_to_string(&profile_path).unwrap_or_default();
+        for k in &initial_uni_keys {
+            assert!(
+                !saved_before.contains(&format!("\"{}\"", k)),
+                "unconfirmed speculative token '{}' must NOT be written to disk",
+                k
+            );
+        }
+
+        // 2. Partial tail backspace (`你好c` -> delete `c`): tail rolls back, prefix stays live!
+        if committed.ends_with('c') {
+            rt.test_key(KeyCode::Backspace, "\x08", Modifiers::default(), true);
+            assert!(
+                !rt.user_store.profile().unigrams.contains_key("c"),
+                "deleted trailing segment must roll back immediately"
+            );
+            assert!(
+                rt.user_store.profile().unigrams.contains_key("你好"),
+                "untouched prefix segment must stay active in memory"
+            );
+            for _ in 0..committed.chars().count() - 1 {
+                rt.test_key(KeyCode::Backspace, "\x08", Modifiers::default(), true);
+            }
+        } else {
+            for _ in 0..committed.chars().count() {
+                rt.test_key(KeyCode::Backspace, "\x08", Modifiers::default(), true);
+            }
+        }
+
+        assert!(
+            rt.user_store.profile().code_prefs.is_empty(),
+            "deleting all committed chars must roll back code_prefs immediately, had {:?} -> {:?}",
+            initial_cp_keys,
+            rt.user_store.profile().code_prefs.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            rt.user_store.profile().unigrams.is_empty(),
+            "deleting all committed chars must roll back unigrams immediately"
+        );
+        assert!(!rt.user_store.has_checkpoint());
+
+        // 3. Re-commit `nihc` and confirm via Enter -> promoted and persisted!
+        for ch in "nihc".chars() {
+            rt.process_key(KeyCode::Char(ch), &ch.to_string(), Modifiers::default());
+        }
+        let out2 = rt.select_global_entry(0);
+        let _committed2 = out2.commit.expect("expected second commit");
+        let confirmed_cp_keys: Vec<String> = rt
+            .user_store
+            .profile()
+            .code_prefs
+            .keys()
+            .cloned()
+            .collect();
+        assert!(!confirmed_cp_keys.is_empty());
+        rt.test_key(KeyCode::Enter, "\r", Modifiers::default(), true);
+        assert!(
+            !rt.user_store.has_checkpoint(),
+            "Enter must promote speculative commit to confirmed baseline"
+        );
+        let _ = rt.user_store.save_if_persistent();
+        let saved_after = std::fs::read_to_string(&profile_path).unwrap();
+        assert!(
+            saved_after.contains("你好"),
+            "confirmed commit must persist to disk"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_toolbox_shortcut_menu_and_selection_events() {
+        let mut rt = make_test_runtime();
+        assert_eq!(rt.config.input.shortcuts.open_toolbox, "");
+
+        let captured = Arc::new(Mutex::new(Vec::<ToolboxTab>::new()));
+        let cap_cb = captured.clone();
+        rt.set_event_notifier(Arc::new(move |ev| {
+            if let RuntimeEvent::OpenToolbox(tab) = ev {
+                cap_cb.lock().unwrap().push(tab);
+            }
+        }));
+
+        // Bind Ctrl+Alt+T to OpenToolbox
+        let mut sc = rt.config.input.shortcuts.clone();
+        sc.open_toolbox = "ctrl+alt+t".to_string();
+        rt.config.input.shortcuts = sc;
+        rt.shortcuts.update_settings(&rt.config.input.shortcuts);
+
+        let mods = Modifiers {
+            ctrl: true,
+            alt: true,
+            shift: false,
+        };
+        let out = rt.test_key(KeyCode::Char('t'), "t", mods, true);
+        assert!(out.eaten);
+
+        let vs = rt.view_state();
+        assert!(vs.visible);
+        assert_eq!(vs.preedit, "小工具");
+        assert_eq!(vs.candidates.len(), 4);
+        assert_eq!(vs.candidates[0].action, Some(CandidateAction::OpenToolboxCalc));
+        assert_eq!(vs.candidates[1].action, Some(CandidateAction::OpenToolboxClipboard));
+        assert_eq!(vs.candidates[2].action, Some(CandidateAction::OpenToolboxPhrases));
+        assert_eq!(vs.candidates[3].action, Some(CandidateAction::OpenToolboxSymbols));
+
+        // Pressing `2` selects Clipboard and emits OpenToolbox(Clipboard)
+        let sel = rt.process_key(KeyCode::Digit(2), "2", Modifiers::default());
+        assert!(sel.eaten);
+        assert!(sel.commit.is_none());
+        assert!(!rt.view_state().visible);
+        assert_eq!(*captured.lock().unwrap(), vec![ToolboxTab::Clipboard]);
+
+        // Re-open and cancel via Escape
+        rt.open_toolbox_menu();
+        assert!(rt.view_state().visible);
+        let esc = rt.process_key(KeyCode::Escape, "", Modifiers::default());
+        assert!(esc.eaten);
+        assert!(!rt.view_state().visible);
+        assert_eq!(captured.lock().unwrap().len(), 1);
+
+        // Bind lone `v`: never breaks Shuangpin or active Quanpin (`lvse`), triggers when idle in Quanpin!
+        let mut sc_v = rt.config.input.shortcuts.clone();
+        sc_v.open_toolbox = "v".to_string();
+        rt.config.input.shortcuts = sc_v;
+        rt.shortcuts.update_settings(&rt.config.input.shortcuts);
+
+        // Ensure Shuangpin is active -> pressing `v` must NOT open toolbox menu
+        rt.config.engine.channels.shuangpin.enabled = true;
+        rt.config.engine.shuangpin_scheme = "xiaohe".to_string();
+        let _ = rt.test_key(KeyCode::Char('v'), "v", Modifiers::default(), true);
+        assert!(!rt.is_toolbox_menu_active());
+
+        // Disable Shuangpin channel (even with stale `shuangpin_scheme` still set, matching real config!)
+        rt.config.engine.channels.shuangpin.enabled = false;
+        rt.config.engine.channels.quanpin.enabled = true;
+        assert!(rt.is_quanpin_mode());
+
+        // Active Quanpin composition (`l` then `v` for `lvse`) must NOT trigger toolbox menu
+        rt.clear_composition();
+        let _ = rt.process_key(KeyCode::Char('l'), "l", Modifiers::default());
+        assert!(rt.is_composing());
+        let _ = rt.test_key(KeyCode::Char('v'), "v", Modifiers::default(), true);
+        assert!(!rt.is_toolbox_menu_active());
+        rt.clear_composition();
+
+        // Idle in Quanpin: simulate real TSF two-phase call (`test_key` THEN `process_key` on `v`)!
+        let v_test = rt.test_key(KeyCode::Char('v'), "v", Modifiers::default(), true);
+        assert!(v_test.eaten);
+        assert!(rt.is_toolbox_menu_active());
+        let v_proc = rt.process_key(KeyCode::Char('v'), "v", Modifiers::default());
+        assert!(v_proc.eaten);
+        assert!(rt.is_toolbox_menu_active(), "paired process_key('v') must not close menu or enter pinyin");
+        assert_eq!(rt.view_state().preedit, "小工具");
+
+        // Holding `v` (auto-repeat) must keep menu open and never fall into pinyin!
+        let v_rep_test = rt.test_key_with_repeat(KeyCode::Char('v'), "v", Modifiers::default(), true, true);
+        assert!(v_rep_test.eaten);
+        assert!(rt.is_toolbox_menu_active());
+        let v_rep_proc = rt.process_key(KeyCode::Char('v'), "v", Modifiers::default());
+        assert!(v_rep_proc.eaten);
+        assert!(rt.is_toolbox_menu_active());
+        assert_eq!(rt.view_state().preedit, "小工具");
+
+        // Fresh second tap on `v` cleanly closes the menu without entering pinyin!
+        let v_close_test = rt.test_key_with_repeat(KeyCode::Char('v'), "v", Modifiers::default(), true, false);
+        assert!(v_close_test.eaten);
+        assert!(!rt.is_toolbox_menu_active());
+        let v_close_proc = rt.process_key(KeyCode::Char('v'), "v", Modifiers::default());
+        assert!(v_close_proc.eaten);
+        assert!(!rt.is_toolbox_menu_active());
+        assert!(!rt.is_composing());
+
+        // Hosts that skip `OnTestKeyDown` (Chromium/Edge/Electron/Win11 Notepad):
+        // direct `process_key_with_repeat('v')` must open, stay open on repeat, close on 2nd tap,
+        // and still allow `l` + `v` (`lvse`) inside composition!
+        let d_open = rt.process_key_with_repeat(KeyCode::Char('v'), "v", Modifiers::default(), false);
+        assert!(d_open.eaten);
+        assert!(rt.is_toolbox_menu_active());
+        assert_eq!(rt.view_state().preedit, "小工具");
+
+        let d_rep = rt.process_key_with_repeat(KeyCode::Char('v'), "v", Modifiers::default(), true);
+        assert!(d_rep.eaten);
+        assert!(rt.is_toolbox_menu_active());
+
+        let d_close = rt.process_key_with_repeat(KeyCode::Char('v'), "v", Modifiers::default(), false);
+        assert!(d_close.eaten);
+        assert!(!rt.is_toolbox_menu_active());
+        assert!(!rt.is_composing());
+
+        let _ = rt.process_key(KeyCode::Char('l'), "l", Modifiers::default());
+        let lv = rt.process_key(KeyCode::Char('v'), "v", Modifiers::default());
+        assert!(lv.eaten);
+        assert!(!rt.is_toolbox_menu_active());
+        assert_eq!(rt.view_state().remaining_raw, "lv");
     }
 
     #[test]

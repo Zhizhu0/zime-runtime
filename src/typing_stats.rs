@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -7,6 +7,32 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const STATS_SCHEMA_VERSION: u32 = 1;
 const FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 const FLUSH_COMMIT_THRESHOLD: u64 = 10;
+/// Maximum days of per-day history persisted per device in `typing_stats.json` (keeps file tiny forever).
+const MAX_DAILY_RETENTION_DAYS: usize = 30;
+/// Number of consecutive calendar days returned to the Settings UI trend chart.
+const TREND_WINDOW_DAYS: i64 = 14;
+/// Sliding window for live CPM (characters per minute).
+const LIVE_SPEED_WINDOW: Duration = Duration::from_secs(60);
+/// Idle gap beyond which live typing speed drops to 0 and active duration stops accumulating.
+const ACTIVE_GAP_MAX_SECS: u64 = 15;
+/// Minimum denominator for live speed calculation to prevent single-commit spikes.
+const MIN_LIVE_SPEED_SECS: f64 = 3.0;
+/// Minimum span and chars required before updating the daily peak CPM.
+const MIN_PEAK_SPAN_SECS: f64 = 5.0;
+const MIN_PEAK_CHARS: u64 = 6;
+
+/// Aggregated typing metrics for a single local calendar day (`YYYY-MM-DD`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DailyTypingBucket {
+    #[serde(default)]
+    pub chars: u64,
+    #[serde(default)]
+    pub commits: u64,
+    #[serde(default)]
+    pub active_secs: u64,
+    #[serde(default)]
+    pub peak_cpm: u32,
+}
 
 /// Per-device cumulative typing statistics stored in `data/typing_stats.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -23,6 +49,8 @@ pub struct DeviceTypingStats {
     pub first_seen_ts: u64,
     #[serde(default)]
     pub updated_ts: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub daily: BTreeMap<String, DailyTypingBucket>,
 }
 
 /// On-disk multi-device typing statistics JSON document (`data/typing_stats.json`).
@@ -43,7 +71,18 @@ fn default_schema_version() -> u32 {
     STATS_SCHEMA_VERSION
 }
 
-/// Read-only snapshot exposed to Settings UI (`/api/typing_stats`).
+/// One calendar day row aggregated across all devices for the Settings UI trend chart.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DailyStatsPoint {
+    pub date: String,
+    pub chars: u64,
+    pub commits: u64,
+    pub active_secs: u64,
+    pub avg_cpm: u32,
+    pub peak_cpm: u32,
+}
+
+/// Read-only snapshot exposed to Settings UI (`/api/typing_stats`) and skin widgets.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TypingStatsSnapshot {
     pub total_chars_all_devices: u64,
@@ -53,6 +92,16 @@ pub struct TypingStatsSnapshot {
     pub current_device_name: String,
     pub current_device_chars: u64,
     pub current_device_commits: u64,
+    pub today_date: String,
+    pub today_chars_all_devices: u64,
+    pub today_commits_all_devices: u64,
+    pub current_device_today_chars: u64,
+    pub current_device_today_commits: u64,
+    pub today_active_secs: u64,
+    pub live_cpm: u32,
+    pub today_avg_cpm: u32,
+    pub today_peak_cpm: u32,
+    pub recent_days: Vec<DailyStatsPoint>,
     pub devices: BTreeMap<String, DeviceTypingStats>,
 }
 
@@ -61,6 +110,10 @@ pub struct TypingStatsStore {
     data: TypingStatsFile,
     dirty_commits: u64,
     last_flush: Instant,
+    /// In-memory rolling commit window for live CPM computation (never persisted).
+    recent_commits: VecDeque<(Instant, u64)>,
+    last_active_ts: Option<u64>,
+    last_active_day: Option<i64>,
 }
 
 fn now_unix_secs() -> u64 {
@@ -68,6 +121,95 @@ fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Convert Gregorian `(year, month, day)` to days since Unix epoch (`1970-01-01`).
+/// Howard Hinnant's civil-to-days algorithm (zero dependencies, exact across leap years).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let m = m as i64;
+    let d = d as i64;
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = m + if m > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Convert days since Unix epoch (`1970-01-01`) to `(year, month, day)`.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + if m <= 2 { 1 } else { 0 }, m as u32, d as u32)
+}
+
+fn format_date_from_days(days: i64) -> String {
+    let (y, m, d) = civil_from_days(days);
+    format!("{:04}-{:02}-{:02}", y, m, d)
+}
+
+/// Return current local calendar day as days since `1970-01-01`.
+/// Uses Win32 `GetLocalTime` on Windows (respects system timezone with zero extra crates).
+fn current_local_days() -> i64 {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTimeWin {
+            w_year: u16,
+            w_month: u16,
+            w_day_of_week: u16,
+            w_day: u16,
+            w_hour: u16,
+            w_minute: u16,
+            w_second: u16,
+            w_milliseconds: u16,
+        }
+        extern "system" {
+            fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+        }
+        let mut st = SystemTimeWin {
+            w_year: 0,
+            w_month: 0,
+            w_day_of_week: 0,
+            w_day: 0,
+            w_hour: 0,
+            w_minute: 0,
+            w_second: 0,
+            w_milliseconds: 0,
+        };
+        unsafe { GetLocalTime(&mut st) };
+        if st.w_year >= 1970 && (1..=12).contains(&st.w_month) && (1..=31).contains(&st.w_day) {
+            return days_from_civil(st.w_year as i64, st.w_month as u32, st.w_day as u32);
+        }
+    }
+    ((now_unix_secs() as i64) + 8 * 3600).div_euclid(86_400)
+}
+
+fn prune_daily_map(daily: &mut BTreeMap<String, DailyTypingBucket>) {
+    while daily.len() > MAX_DAILY_RETENTION_DAYS {
+        if let Some(oldest_key) = daily.keys().next().cloned() {
+            daily.remove(&oldest_key);
+        } else {
+            break;
+        }
+    }
+}
+
+fn calc_avg_cpm(chars: u64, active_secs: u64) -> u32 {
+    if chars == 0 || active_secs < 3 {
+        return 0;
+    }
+    ((chars as f64 * 60.0) / active_secs as f64)
+        .round()
+        .clamp(0.0, 9999.0) as u32
 }
 
 fn detect_platform() -> &'static str {
@@ -203,6 +345,7 @@ impl TypingStatsStore {
                 total_commits: 0,
                 first_seen_ts: now,
                 updated_ts: now,
+                daily: BTreeMap::new(),
             }
         });
         if entry.device_name.is_empty() {
@@ -219,6 +362,9 @@ impl TypingStatsStore {
             data: loaded,
             dirty_commits: 0,
             last_flush: Instant::now(),
+            recent_commits: VecDeque::new(),
+            last_active_ts: None,
+            last_active_day: None,
         };
         if need_initial_save {
             let _ = store.flush();
@@ -226,13 +372,83 @@ impl TypingStatsStore {
         store
     }
 
+    fn compute_live_speed(&self, now: Instant) -> (u32, u64, f64) {
+        let Some(&(newest_at, _)) = self.recent_commits.back() else {
+            return (0, 0, 0.0);
+        };
+        if now.duration_since(newest_at).as_secs() > ACTIVE_GAP_MAX_SECS {
+            return (0, 0, 0.0);
+        }
+        let cutoff = now.checked_sub(LIVE_SPEED_WINDOW);
+        let mut oldest_at = newest_at;
+        let mut total_chars = 0u64;
+        for &(ts, ch) in &self.recent_commits {
+            if let Some(c) = cutoff {
+                if ts < c {
+                    continue;
+                }
+            }
+            if ts < oldest_at {
+                oldest_at = ts;
+            }
+            total_chars = total_chars.saturating_add(ch);
+        }
+        if total_chars == 0 {
+            return (0, 0, 0.0);
+        }
+        let raw_span = newest_at.saturating_duration_since(oldest_at).as_secs_f64();
+        let eff_span = raw_span.max(MIN_LIVE_SPEED_SECS).min(LIVE_SPEED_WINDOW.as_secs_f64());
+        let cpm = ((total_chars as f64 * 60.0) / eff_span)
+            .round()
+            .clamp(0.0, 9999.0) as u32;
+        (cpm, total_chars, raw_span)
+    }
+
     /// Record committed text into the current device's counter (throttled atomic save).
     pub fn record_commit(&mut self, text: &str) {
+        self.record_commit_at(text, Instant::now(), now_unix_secs(), current_local_days());
+    }
+
+    fn record_commit_at(&mut self, text: &str, now_inst: Instant, now_ts: u64, today_days: i64) {
         let chars = text.chars().filter(|c| !c.is_control()).count() as u64;
         if chars == 0 {
             return;
         }
-        let now = now_unix_secs();
+        let today_key = format_date_from_days(today_days);
+
+        // Trim expired entries from the sliding live-speed window.
+        if let Some(cutoff) = now_inst.checked_sub(LIVE_SPEED_WINDOW) {
+            while let Some(&(ts, _)) = self.recent_commits.front() {
+                if ts < cutoff {
+                    self.recent_commits.pop_front();
+                } else {
+                    break;
+                }
+            }
+        }
+        if let Some(&(prev_at, _)) = self.recent_commits.back() {
+            if now_inst.saturating_duration_since(prev_at).as_secs() > ACTIVE_GAP_MAX_SECS {
+                self.recent_commits.clear();
+            }
+        }
+        self.recent_commits.push_back((now_inst, chars));
+        let (live_cpm, win_chars, raw_span) = self.compute_live_speed(now_inst);
+
+        // Accumulate active typing duration when consecutive commits fall within the active gap.
+        let added_active_secs = match (self.last_active_ts, self.last_active_day) {
+            (Some(prev_ts), Some(prev_day)) if prev_day == today_days && now_ts >= prev_ts => {
+                let delta = now_ts - prev_ts;
+                if delta <= ACTIVE_GAP_MAX_SECS {
+                    delta
+                } else {
+                    1
+                }
+            }
+            _ => 1,
+        };
+        self.last_active_ts = Some(now_ts);
+        self.last_active_day = Some(today_days);
+
         let cur_id = self.data.current_device_id.clone();
         let entry = self
             .data
@@ -243,15 +459,25 @@ impl TypingStatsStore {
                 platform: detect_platform().to_string(),
                 total_chars: 0,
                 total_commits: 0,
-                first_seen_ts: now,
-                updated_ts: now,
+                first_seen_ts: now_ts,
+                updated_ts: now_ts,
+                daily: BTreeMap::new(),
             });
         entry.total_chars = entry.total_chars.saturating_add(chars);
         entry.total_commits = entry.total_commits.saturating_add(1);
         if entry.first_seen_ts == 0 {
-            entry.first_seen_ts = now;
+            entry.first_seen_ts = now_ts;
         }
-        entry.updated_ts = now;
+        entry.updated_ts = now_ts;
+
+        let bucket = entry.daily.entry(today_key).or_default();
+        bucket.chars = bucket.chars.saturating_add(chars);
+        bucket.commits = bucket.commits.saturating_add(1);
+        bucket.active_secs = bucket.active_secs.saturating_add(added_active_secs);
+        if raw_span >= MIN_PEAK_SPAN_SECS && win_chars >= MIN_PEAK_CHARS && live_cpm > bucket.peak_cpm {
+            bucket.peak_cpm = live_cpm;
+        }
+        prune_daily_map(&mut entry.daily);
 
         self.dirty_commits += 1;
         if self.dirty_commits >= FLUSH_COMMIT_THRESHOLD
@@ -289,9 +515,34 @@ impl TypingStatsStore {
                         }
                         changed = true;
                     }
+                    for (date, rb) in &remote.daily {
+                        let lb = local.daily.entry(date.clone()).or_insert_with(|| {
+                            changed = true;
+                            rb.clone()
+                        });
+                        if rb.chars > lb.chars {
+                            lb.chars = rb.chars;
+                            changed = true;
+                        }
+                        if rb.commits > lb.commits {
+                            lb.commits = rb.commits;
+                            changed = true;
+                        }
+                        if rb.active_secs > lb.active_secs {
+                            lb.active_secs = rb.active_secs;
+                            changed = true;
+                        }
+                        if rb.peak_cpm > lb.peak_cpm {
+                            lb.peak_cpm = rb.peak_cpm;
+                            changed = true;
+                        }
+                    }
+                    prune_daily_map(&mut local.daily);
                 }
                 None => {
-                    self.data.devices.insert(dev_id.clone(), remote.clone());
+                    let mut cloned = remote.clone();
+                    prune_daily_map(&mut cloned.daily);
+                    self.data.devices.insert(dev_id.clone(), cloned);
                     changed = true;
                 }
             }
@@ -301,15 +552,65 @@ impl TypingStatsStore {
         }
     }
 
-    /// Return aggregated multi-device statistics snapshot for Settings UI.
+    /// Return aggregated multi-device statistics snapshot for Settings UI & skin widgets.
     pub fn snapshot(&self) -> TypingStatsSnapshot {
+        self.snapshot_at(Instant::now(), current_local_days())
+    }
+
+    fn snapshot_at(&self, now_inst: Instant, today_days: i64) -> TypingStatsSnapshot {
+        let today_date = format_date_from_days(today_days);
         let mut total_chars = 0u64;
         let mut total_commits = 0u64;
+        let mut today_chars_all = 0u64;
+        let mut today_commits_all = 0u64;
+        let mut today_active_secs = 0u64;
+        let mut today_peak_cpm = 0u32;
+
         for d in self.data.devices.values() {
             total_chars = total_chars.saturating_add(d.total_chars);
             total_commits = total_commits.saturating_add(d.total_commits);
+            if let Some(tb) = d.daily.get(&today_date) {
+                today_chars_all = today_chars_all.saturating_add(tb.chars);
+                today_commits_all = today_commits_all.saturating_add(tb.commits);
+                today_active_secs = today_active_secs.saturating_add(tb.active_secs);
+                if tb.peak_cpm > today_peak_cpm {
+                    today_peak_cpm = tb.peak_cpm;
+                }
+            }
         }
+
+        let mut recent_days = Vec::with_capacity(TREND_WINDOW_DAYS as usize);
+        for offset in (0..TREND_WINDOW_DAYS).rev() {
+            let date = format_date_from_days(today_days - offset);
+            let mut chars = 0u64;
+            let mut commits = 0u64;
+            let mut active_secs = 0u64;
+            let mut peak_cpm = 0u32;
+            for d in self.data.devices.values() {
+                if let Some(b) = d.daily.get(&date) {
+                    chars = chars.saturating_add(b.chars);
+                    commits = commits.saturating_add(b.commits);
+                    active_secs = active_secs.saturating_add(b.active_secs);
+                    if b.peak_cpm > peak_cpm {
+                        peak_cpm = b.peak_cpm;
+                    }
+                }
+            }
+            recent_days.push(DailyStatsPoint {
+                date,
+                chars,
+                commits,
+                active_secs,
+                avg_cpm: calc_avg_cpm(chars, active_secs),
+                peak_cpm,
+            });
+        }
+
         let cur = self.data.devices.get(&self.data.current_device_id);
+        let cur_today = cur.and_then(|d| d.daily.get(&today_date));
+        let (live_cpm, _, _) = self.compute_live_speed(now_inst);
+        let today_avg_cpm = calc_avg_cpm(today_chars_all, today_active_secs);
+
         TypingStatsSnapshot {
             total_chars_all_devices: total_chars,
             total_commits_all_devices: total_commits,
@@ -320,6 +621,16 @@ impl TypingStatsStore {
                 .unwrap_or_else(detect_device_name),
             current_device_chars: cur.map(|d| d.total_chars).unwrap_or(0),
             current_device_commits: cur.map(|d| d.total_commits).unwrap_or(0),
+            today_date,
+            today_chars_all_devices: today_chars_all,
+            today_commits_all_devices: today_commits_all,
+            current_device_today_chars: cur_today.map(|b| b.chars).unwrap_or(0),
+            current_device_today_commits: cur_today.map(|b| b.commits).unwrap_or(0),
+            today_active_secs,
+            live_cpm,
+            today_avg_cpm,
+            today_peak_cpm,
+            recent_days,
             devices: self.data.devices.clone(),
         }
     }
@@ -392,6 +703,7 @@ mod tests {
                 total_commits: 40,
                 first_seen_ts: 1000,
                 updated_ts: 2000,
+                daily: BTreeMap::new(),
             },
         );
         store2.merge_remote(&TypingStatsFile {
@@ -403,6 +715,58 @@ mod tests {
         assert_eq!(snap2.device_count, 2);
         assert_eq!(snap2.total_chars_all_devices, 109);
         assert_eq!(snap2.current_device_chars, 9);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_daily_buckets_speed_idle_and_retention() {
+        let dir = std::env::temp_dir().join(format!(
+            "zime_typing_daily_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = TypingStatsStore::load_or_create(&dir);
+        let t0 = Instant::now();
+        let d0 = days_from_civil(2026, 12, 26);
+        let base_ts = 1_798_250_000u64;
+
+        // Yesterday commits
+        store.record_commit_at("昨天输入测试", t0, base_ts, d0 - 1);
+        // Today burst: 27 chars over 10 seconds -> live speed ~162 CPM
+        store.record_commit_at("今天第一句打字内容", t0 + Duration::from_secs(20), base_ts + 20, d0);
+        store.record_commit_at("今天第二句继续输入", t0 + Duration::from_secs(25), base_ts + 25, d0);
+        store.record_commit_at("今天第三句快速打完", t0 + Duration::from_secs(30), base_ts + 30, d0);
+
+        let snap = store.snapshot_at(t0 + Duration::from_secs(31), d0);
+        assert_eq!(snap.today_date, "2026-12-26");
+        assert_eq!(snap.today_chars_all_devices, 27);
+        assert_eq!(snap.today_commits_all_devices, 3);
+        assert_eq!(snap.total_chars_all_devices, 33);
+        assert_eq!(snap.recent_days.len(), 14);
+        assert_eq!(snap.recent_days[12].chars, 6);
+        assert_eq!(snap.recent_days[13].chars, 27);
+        assert!(snap.live_cpm >= 150 && snap.live_cpm <= 170, "live_cpm={}", snap.live_cpm);
+        assert!(snap.today_peak_cpm >= 150, "peak_cpm={}", snap.today_peak_cpm);
+        assert!(snap.today_avg_cpm > 0, "today_avg_cpm={}", snap.today_avg_cpm);
+
+        // After idle gap, live CPM returns to 0 while today's stats remain intact.
+        let idle_snap = store.snapshot_at(t0 + Duration::from_secs(60), d0);
+        assert_eq!(idle_snap.live_cpm, 0);
+        assert_eq!(idle_snap.today_chars_all_devices, 27);
+        assert!(idle_snap.today_peak_cpm >= 150);
+
+        // Daily retention cap keeps only the most recent 30 days.
+        for i in 0..40 {
+            store.record_commit_at(
+                "测",
+                t0 + Duration::from_secs(100 + i),
+                base_ts + 100 + i,
+                d0 + 1 + i as i64,
+            );
+        }
+        let dev = store.data.devices.get(&store.data.current_device_id).unwrap();
+        assert_eq!(dev.daily.len(), MAX_DAILY_RETENTION_DAYS);
 
         let _ = fs::remove_dir_all(&dir);
     }

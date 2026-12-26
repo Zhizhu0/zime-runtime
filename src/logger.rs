@@ -43,6 +43,28 @@ pub fn init_logger(root_dir: &std::path::Path) -> PathBuf {
     log_path
 }
 
+/// Rebind the active logger file to `<root_dir>/logs/zime.log` when the user changes `DataDir`
+/// at runtime so subsequent log output never lingers in the previous directory.
+pub fn rebind_logger(root_dir: &std::path::Path) -> PathBuf {
+    let Some(m) = LOGGER.get() else {
+        return init_logger(root_dir);
+    };
+    let log_dir = root_dir.join("logs");
+    let _ = fs::create_dir_all(&log_dir);
+    let log_path = log_dir.join("zime.log");
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .ok();
+    if let Ok(mut st) = m.lock() {
+        st.path = log_path.clone();
+        st.file = file;
+    }
+    log_line("INIT", &format!("ZIME log file switched to: {}", log_path.display()));
+    log_path
+}
+
 pub fn log_path_string() -> String {
     LOGGER
         .get()
