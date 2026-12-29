@@ -76,6 +76,9 @@ let LAST_SERVER_INPUT = {
   script_mode: 'simplified',
   inline_setting_candidates: true,
   show_corrected_preedit: true,
+  expand_on_page: false,
+  commit_on_symbol_while_composing: false,
+  commit_raw_on_interrupt: false,
 };
 
 const TAB_TITLES = {
@@ -449,6 +452,9 @@ function recordServerInputState(cfg) {
     script_mode: cfg.input.script_mode || 'simplified',
     inline_setting_candidates: cfg.input.inline_setting_candidates !== false,
     show_corrected_preedit: cfg.input.show_corrected_preedit !== false,
+    expand_on_page: !!cfg.input.expand_on_page,
+    commit_on_symbol_while_composing: !!cfg.input.commit_on_symbol_while_composing,
+    commit_raw_on_interrupt: !!cfg.input.commit_raw_on_interrupt,
   };
 }
 
@@ -562,7 +568,7 @@ function applyServerInputState(data) {
       changed = true;
     }
   }
-  for (const field of ['numpad_decimal_always_english', 'period_after_digit_english', 'inline_setting_candidates', 'show_corrected_preedit']) {
+  for (const field of ['numpad_decimal_always_english', 'period_after_digit_english', 'inline_setting_candidates', 'show_corrected_preedit', 'expand_on_page', 'commit_on_symbol_while_composing', 'commit_raw_on_interrupt']) {
     if (typeof data[field] === 'boolean' && data[field] !== LAST_SERVER_INPUT[field]) {
       LAST_SERVER_INPUT[field] = data[field];
       CFG.input[field] = data[field];
@@ -1124,6 +1130,9 @@ function ensureInputCfg() {
       script_mode: 'simplified',
       inline_setting_candidates: true,
       show_corrected_preedit: true,
+      expand_on_page: false,
+      commit_on_symbol_while_composing: false,
+      commit_raw_on_interrupt: false,
       shortcuts: { toggle_input_mode: 'shift', toggle_punctuation_mode: '', toggle_script_mode: '', open_toolbox: '' },
     };
   }
@@ -1132,6 +1141,15 @@ function ensureInputCfg() {
   }
   if (typeof CFG.input.period_after_digit_english !== 'boolean') {
     CFG.input.period_after_digit_english = true;
+  }
+  if (typeof CFG.input.expand_on_page !== 'boolean') {
+    CFG.input.expand_on_page = false;
+  }
+  if (typeof CFG.input.commit_on_symbol_while_composing !== 'boolean') {
+    CFG.input.commit_on_symbol_while_composing = false;
+  }
+  if (typeof CFG.input.commit_raw_on_interrupt !== 'boolean') {
+    CFG.input.commit_raw_on_interrupt = false;
   }
   if (!CFG.input.shortcuts) {
     CFG.input.shortcuts = { toggle_input_mode: 'shift', toggle_punctuation_mode: '', toggle_script_mode: '', open_toolbox: '' };
@@ -1171,6 +1189,12 @@ function renderInputHabits() {
   if (chk) chk.checked = inp.inline_setting_candidates !== false;
   const chkCorr = document.getElementById('chkShowCorrectedPreedit');
   if (chkCorr) chkCorr.checked = inp.show_corrected_preedit !== false;
+  const chkExpand = document.getElementById('chkExpandOnPage');
+  if (chkExpand) chkExpand.checked = !!inp.expand_on_page;
+  const chkCommitSym = document.getElementById('chkCommitOnSymbol');
+  if (chkCommitSym) chkCommitSym.checked = !!inp.commit_on_symbol_while_composing;
+  const chkCommitInt = document.getElementById('chkCommitRawOnInterrupt');
+  if (chkCommitInt) chkCommitInt.checked = !!inp.commit_raw_on_interrupt;
 
   const sc = inp.shortcuts || {};
   const setSc = (inId, prevId, val) => {

@@ -9,7 +9,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const MAX_CALC_HISTORY: usize = 30;
-const MAX_CLIPBOARD_ITEMS: usize = 50;
+const DEFAULT_MAX_CLIPBOARD_ITEMS: usize = 50;
+const MIN_CLIPBOARD_ITEMS: usize = 5;
+const MAX_CLIPBOARD_ITEMS_LIMIT: usize = 500;
 const MAX_CLIPBOARD_TEXT_BYTES: usize = 64 * 1024;
 
 /// Available toolbox tabs matching the candidate-bar quick menu order (1..=4).
@@ -82,6 +84,75 @@ pub enum ClipboardKind {
     Image,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardSortMode {
+    /// Sort newest items first (by creation/copy timestamp).
+    #[default]
+    Time,
+    /// Sort most-used items first, tie-breaking by recency.
+    Frequency,
+    /// Weighted blend of recency decay and log usage frequency.
+    Auto,
+}
+
+impl ClipboardSortMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Time => "time",
+            Self::Frequency => "frequency",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "frequency" | "freq" | "use_count" | "频率" | "使用频率" => Self::Frequency,
+            "auto" | "weighted" | "自动" => Self::Auto,
+            _ => Self::Time,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Time => "时间",
+            Self::Frequency => "频率",
+            Self::Auto => "自动",
+        }
+    }
+}
+
+fn default_max_clipboard_items() -> usize {
+    DEFAULT_MAX_CLIPBOARD_ITEMS
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipboardSettings {
+    #[serde(default = "default_max_clipboard_items")]
+    pub max_items: usize,
+    #[serde(default)]
+    pub sort_mode: ClipboardSortMode,
+}
+
+impl Default for ClipboardSettings {
+    fn default() -> Self {
+        Self {
+            max_items: DEFAULT_MAX_CLIPBOARD_ITEMS,
+            sort_mode: ClipboardSortMode::Time,
+        }
+    }
+}
+
+impl ClipboardSettings {
+    pub fn sanitized(mut self) -> Self {
+        self.max_items = self
+            .max_items
+            .clamp(MIN_CLIPBOARD_ITEMS, MAX_CLIPBOARD_ITEMS_LIMIT);
+        self
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClipboardItem {
     pub id: u64,
@@ -99,6 +170,10 @@ pub struct ClipboardItem {
     pub image_hash: Option<String>,
     pub pinned: bool,
     pub ts: u64,
+    #[serde(default)]
+    pub use_count: u64,
+    #[serde(default)]
+    pub last_used_ts: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,6 +182,8 @@ struct ClipboardHistoryFile {
     version: u32,
     #[serde(default = "default_next_id")]
     next_id: u64,
+    #[serde(default)]
+    settings: ClipboardSettings,
     #[serde(default)]
     items: Vec<ClipboardItem>,
 }
@@ -118,6 +195,10 @@ pub struct QuickPhrase {
     pub content: String,
     #[serde(default)]
     pub category: String,
+    /// Optional trigger condition: ASCII raw code (e.g. `z` -> `zime`) or Chinese candidate text
+    /// (e.g. `地址` -> `我的家` injected right after the `地址` candidate).
+    #[serde(default)]
+    pub trigger: String,
     #[serde(default)]
     pub updated_ts: u64,
 }
@@ -151,6 +232,7 @@ fn default_next_id() -> u64 {
 pub struct ToolboxSnapshot {
     pub calc_history: Vec<CalcHistoryItem>,
     pub clipboard: Vec<ClipboardItem>,
+    pub clipboard_settings: ClipboardSettings,
     pub phrases: Vec<QuickPhrase>,
     pub symbol_categories: Vec<SymbolCategory>,
 }
@@ -162,6 +244,7 @@ pub struct ToolboxStore {
     clipboard_images_dir: PathBuf,
     calc_history: VecDeque<CalcHistoryItem>,
     clipboard: Vec<ClipboardItem>,
+    clipboard_settings: ClipboardSettings,
     next_clip_id: u64,
     phrases_file: QuickPhrasesFile,
 }
@@ -180,6 +263,7 @@ impl ToolboxStore {
             clipboard_images_dir,
             calc_history: VecDeque::new(),
             clipboard: clip_file.items,
+            clipboard_settings: clip_file.settings.sanitized(),
             next_clip_id: clip_file.next_id,
             phrases_file,
         }
@@ -193,6 +277,7 @@ impl ToolboxStore {
         self.phrases_file = Self::load_phrases_file(&self.phrases_path);
         let clip_file = Self::load_clipboard_file(&self.clipboard_path, &self.clipboard_images_dir);
         self.clipboard = clip_file.items;
+        self.clipboard_settings = clip_file.settings.sanitized();
         self.next_clip_id = clip_file.next_id;
     }
 
@@ -228,6 +313,7 @@ impl ToolboxStore {
         ClipboardHistoryFile {
             version: 1,
             next_id: 1,
+            settings: ClipboardSettings::default(),
             items: Vec::new(),
         }
     }
@@ -241,6 +327,7 @@ impl ToolboxStore {
         let doc = ClipboardHistoryFile {
             version: 1,
             next_id: self.next_clip_id,
+            settings: self.clipboard_settings.clone(),
             items: self.clipboard.clone(),
         };
         if let Ok(json) = serde_json::to_string(&doc) {
@@ -287,6 +374,7 @@ impl ToolboxStore {
                     title: "收到确认".to_string(),
                     content: "好的，收到，我马上处理。".to_string(),
                     category: "回复".to_string(),
+                    trigger: String::new(),
                     updated_ts: ts,
                 },
                 QuickPhrase {
@@ -294,6 +382,7 @@ impl ToolboxStore {
                     title: "稍后联系".to_string(),
                     content: "目前不太方便，稍后第一时间联系您。".to_string(),
                     category: "回复".to_string(),
+                    trigger: String::new(),
                     updated_ts: ts,
                 },
                 QuickPhrase {
@@ -301,6 +390,7 @@ impl ToolboxStore {
                     title: "感谢反馈".to_string(),
                     content: "感谢您的反馈，这边会尽快跟进！".to_string(),
                     category: "礼貌".to_string(),
+                    trigger: String::new(),
                     updated_ts: ts,
                 },
                 QuickPhrase {
@@ -308,6 +398,7 @@ impl ToolboxStore {
                     title: "会议链接提示".to_string(),
                     content: "请查收会议纪要，有问题随时沟通。".to_string(),
                     category: "办公".to_string(),
+                    trigger: String::new(),
                     updated_ts: ts,
                 },
             ],
@@ -363,22 +454,102 @@ impl ToolboxStore {
 
     // ---- Clipboard ----
 
+    pub fn clipboard_settings(&self) -> ClipboardSettings {
+        self.clipboard_settings.clone()
+    }
+
+    pub fn set_clipboard_settings(&mut self, settings: ClipboardSettings) {
+        self.clipboard_settings = settings.sanitized();
+        self.sort_and_trim_clipboard();
+        self.save_clipboard();
+    }
+
+    pub fn record_clipboard_use(&mut self, id: u64) -> bool {
+        let now = current_unix_ts();
+        if let Some(item) = self.clipboard.iter_mut().find(|c| c.id == id) {
+            item.use_count = item.use_count.saturating_add(1);
+            item.last_used_ts = now;
+            self.sort_and_trim_clipboard();
+            self.save_clipboard();
+            return true;
+        }
+        false
+    }
+
+    pub fn clipboard_image_file_by_id(&self, id: u64) -> Option<PathBuf> {
+        let item = self
+            .clipboard
+            .iter()
+            .find(|c| c.id == id && c.kind == ClipboardKind::Image)?;
+        let fname = item.image_file.as_deref()?;
+        Some(self.clipboard_images_dir.join(fname))
+    }
+
+    pub fn update_clipboard_image_png(
+        &mut self,
+        id: u64,
+        png_bytes: &[u8],
+        width: u32,
+        height: u32,
+        hash_hex: &str,
+    ) -> Result<ClipboardItem, String> {
+        if png_bytes.is_empty() || width == 0 || height == 0 || png_bytes.len() > 24 * 1024 * 1024 {
+            return Err("无效的图片数据或尺寸".to_string());
+        }
+        let pos = self
+            .clipboard
+            .iter()
+            .position(|c| c.id == id && c.kind == ClipboardKind::Image)
+            .ok_or_else(|| "未找到对应的剪切板图片记录".to_string())?;
+        let old_file = self.clipboard[pos].image_file.clone();
+        let file_name = format!("clip_{}.png", hash_hex);
+        let target = self.clipboard_images_dir.join(&file_name);
+        fs::create_dir_all(&self.clipboard_images_dir)
+            .map_err(|e| format!("创建图片目录失败: {}", e))?;
+        let tmp = target.with_extension("png.tmp");
+        fs::write(&tmp, png_bytes).map_err(|e| format!("写入图片临时文件失败: {}", e))?;
+        if fs::rename(&tmp, &target).is_err() {
+            let _ = fs::remove_file(&target);
+            fs::rename(&tmp, &target).map_err(|e| format!("保存图片失败: {}", e))?;
+        }
+        let now = current_unix_ts();
+        let updated = {
+            let item = &mut self.clipboard[pos];
+            item.image_file = Some(file_name.clone());
+            item.image_w = Some(width);
+            item.image_h = Some(height);
+            item.image_hash = Some(hash_hex.to_string());
+            item.text = format!("图片 {}×{}", width, height);
+            item.last_used_ts = now;
+            item.clone()
+        };
+        if old_file.as_deref() != Some(file_name.as_str()) {
+            self.remove_image_file(old_file.as_deref());
+        }
+        self.sort_and_trim_clipboard();
+        self.save_clipboard();
+        Ok(updated)
+    }
+
     pub fn push_clipboard(&mut self, text: &str) -> bool {
         if text.trim().is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
             return false;
         }
-        // Preserve pinned flag when an existing entry is copied again.
+        let now = current_unix_ts();
+        // Preserve pinned flag & usage count when an existing entry is copied again.
         let mut was_pinned = false;
+        let mut prev_uses = 0u64;
         if let Some(pos) = self
             .clipboard
             .iter()
             .position(|c| c.kind == ClipboardKind::Text && c.text == text)
         {
-            if pos == 0 {
+            if pos == 0 && self.clipboard_settings.sort_mode == ClipboardSortMode::Time {
                 return false;
             }
             let prev = self.clipboard.remove(pos);
             was_pinned = prev.pinned;
+            prev_uses = prev.use_count;
         }
         let item = ClipboardItem {
             id: self.next_clip_id,
@@ -389,7 +560,9 @@ impl ToolboxStore {
             image_h: None,
             image_hash: None,
             pinned: was_pinned,
-            ts: current_unix_ts(),
+            ts: now,
+            use_count: prev_uses,
+            last_used_ts: now,
         };
         self.next_clip_id += 1;
         self.clipboard.insert(0, item);
@@ -408,17 +581,20 @@ impl ToolboxStore {
         if png_bytes.is_empty() || width == 0 || height == 0 || png_bytes.len() > 16 * 1024 * 1024 {
             return false;
         }
+        let now = current_unix_ts();
         let mut was_pinned = false;
+        let mut prev_uses = 0u64;
         if let Some(pos) = self
             .clipboard
             .iter()
             .position(|c| c.kind == ClipboardKind::Image && c.image_hash.as_deref() == Some(hash_hex))
         {
-            if pos == 0 {
+            if pos == 0 && self.clipboard_settings.sort_mode == ClipboardSortMode::Time {
                 return false;
             }
             let prev = self.clipboard.remove(pos);
             was_pinned = prev.pinned;
+            prev_uses = prev.use_count;
         }
         let file_name = format!("clip_{}.png", hash_hex);
         let target = self.clipboard_images_dir.join(&file_name);
@@ -439,7 +615,9 @@ impl ToolboxStore {
             image_h: Some(height),
             image_hash: Some(hash_hex.to_string()),
             pinned: was_pinned,
-            ts: current_unix_ts(),
+            ts: now,
+            use_count: prev_uses,
+            last_used_ts: now,
         };
         self.next_clip_id += 1;
         self.clipboard.insert(0, item);
@@ -448,13 +626,39 @@ impl ToolboxStore {
         true
     }
 
+    fn auto_score(item: &ClipboardItem, now_ts: u64) -> f64 {
+        let ref_ts = item.last_used_ts.max(item.ts);
+        let age_hours = (now_ts.saturating_sub(ref_ts) as f64) / 3600.0;
+        let recency = 100.0 / (1.0 + age_hours / 24.0);
+        let freq = ((item.use_count + 1) as f64).ln() * 35.0;
+        recency + freq
+    }
+
     fn sort_and_trim_clipboard(&mut self) {
+        let mode = self.clipboard_settings.sort_mode;
+        let max_items = self.clipboard_settings.max_items;
+        let now = current_unix_ts();
         self.clipboard.sort_by(|a, b| {
             b.pinned
                 .cmp(&a.pinned)
-                .then_with(|| b.ts.cmp(&a.ts))
-                .then_with(|| b.id.cmp(&a.id))
+                .then_with(|| match mode {
+                    ClipboardSortMode::Time => b.ts.cmp(&a.ts).then_with(|| b.id.cmp(&a.id)),
+                    ClipboardSortMode::Frequency => b
+                        .use_count
+                        .cmp(&a.use_count)
+                        .then_with(|| b.last_used_ts.max(b.ts).cmp(&a.last_used_ts.max(a.ts)))
+                        .then_with(|| b.id.cmp(&a.id)),
+                    ClipboardSortMode::Auto => {
+                        let sa = Self::auto_score(a, now);
+                        let sb = Self::auto_score(b, now);
+                        sb.partial_cmp(&sa)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| b.ts.cmp(&a.ts))
+                            .then_with(|| b.id.cmp(&a.id))
+                    }
+                })
         });
+        // After sorting, drop from the tail (the last unpinned items in current sort order).
         let mut unpinned_seen = 0usize;
         let mut removed_files = Vec::new();
         self.clipboard.retain(|c| {
@@ -462,7 +666,7 @@ impl ToolboxStore {
                 true
             } else {
                 unpinned_seen += 1;
-                if unpinned_seen <= MAX_CLIPBOARD_ITEMS {
+                if unpinned_seen <= max_items {
                     true
                 } else {
                     if let Some(f) = &c.image_file {
@@ -526,12 +730,17 @@ impl ToolboxStore {
 
     // ---- Quick Phrases ----
 
+    pub fn quick_phrases(&self) -> &[QuickPhrase] {
+        &self.phrases_file.items
+    }
+
     pub fn upsert_phrase(
         &mut self,
         id: Option<u64>,
         title: &str,
         content: &str,
         category: &str,
+        trigger: &str,
     ) -> Result<QuickPhrase, String> {
         let clean_content = content.trim();
         if clean_content.is_empty() {
@@ -544,6 +753,7 @@ impl ToolboxStore {
             title.trim().to_string()
         };
         let clean_cat = category.trim().to_string();
+        let clean_trigger = trigger.trim().to_string();
         let ts = current_unix_ts();
 
         let saved = if let Some(target_id) = id {
@@ -551,6 +761,7 @@ impl ToolboxStore {
                 existing.title = clean_title;
                 existing.content = clean_content.to_string();
                 existing.category = clean_cat;
+                existing.trigger = clean_trigger;
                 existing.updated_ts = ts;
                 existing.clone()
             } else {
@@ -559,6 +770,7 @@ impl ToolboxStore {
                     title: clean_title,
                     content: clean_content.to_string(),
                     category: clean_cat,
+                    trigger: clean_trigger,
                     updated_ts: ts,
                 };
                 self.phrases_file.next_id += 1;
@@ -571,6 +783,7 @@ impl ToolboxStore {
                 title: clean_title,
                 content: clean_content.to_string(),
                 category: clean_cat,
+                trigger: clean_trigger,
                 updated_ts: ts,
             };
             self.phrases_file.next_id += 1;
@@ -595,6 +808,7 @@ impl ToolboxStore {
         ToolboxSnapshot {
             calc_history: self.calc_history.iter().cloned().collect(),
             clipboard: self.clipboard.clone(),
+            clipboard_settings: self.clipboard_settings.clone(),
             phrases: self.phrases_file.items.clone(),
             symbol_categories: builtin_symbol_categories(),
         }
@@ -951,9 +1165,9 @@ mod tests {
         assert_eq!(store.clipboard.len(), 1);
         assert_eq!(store.clipboard[0].text, "第一条");
 
-        let created = store.upsert_phrase(None, "邮箱", "hi@example.com", "联系").unwrap();
+        let created = store.upsert_phrase(None, "邮箱", "hi@example.com", "联系", "mail").unwrap();
         let store2 = ToolboxStore::load_or_create(&dir);
-        assert!(store2.phrases_file.items.iter().any(|p| p.id == created.id && p.content == "hi@example.com"));
+        assert!(store2.phrases_file.items.iter().any(|p| p.id == created.id && p.content == "hi@example.com" && p.trigger == "mail"));
         // Clipboard survives restart
         assert_eq!(store2.clipboard.len(), 1);
         assert_eq!(store2.clipboard[0].text, "第一条");
@@ -974,6 +1188,46 @@ mod tests {
 
         // Pinyin category is included in built-in symbols
         assert!(builtin_symbol_categories().iter().any(|c| c.id == "pinyin" && c.items.contains(&"ā")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_clipboard_sort_modes_and_tail_eviction() {
+        let dir = std::env::temp_dir().join(format!(
+            "zime_toolbox_clip_sort_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = ToolboxStore::load_or_create(&dir);
+        store.set_clipboard_settings(ClipboardSettings {
+            max_items: 5,
+            sort_mode: ClipboardSortMode::Frequency,
+        });
+        for i in 1..=5 {
+            assert!(store.push_clipboard(&format!("item{}", i)));
+        }
+        let id1 = store.clipboard.iter().find(|c| c.text == "item1").unwrap().id;
+        assert!(store.record_clipboard_use(id1));
+        assert!(store.record_clipboard_use(id1));
+        assert_eq!(store.clipboard[0].text, "item1", "most used item must sort first");
+
+        // Adding a 6th item evicts the LAST unpinned item in current sort order (not item1!).
+        assert!(store.push_clipboard("item6"));
+        assert_eq!(store.clipboard.len(), 5);
+        assert!(store.clipboard.iter().any(|c| c.text == "item1"));
+
+        // Auto mode blends recency and frequency cleanly.
+        store.set_clipboard_settings(ClipboardSettings {
+            max_items: 5,
+            sort_mode: ClipboardSortMode::Auto,
+        });
+        assert_eq!(store.clipboard[0].text, "item1");
+
+        // Settings survive restart.
+        let reloaded = ToolboxStore::load_or_create(&dir);
+        assert_eq!(reloaded.clipboard_settings().max_items, 5);
+        assert_eq!(reloaded.clipboard_settings().sort_mode, ClipboardSortMode::Auto);
 
         let _ = fs::remove_dir_all(&dir);
     }

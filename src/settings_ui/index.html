@@ -422,6 +422,63 @@
             <span class="mp-out">fu'jian</span>
           </div>
         </div>
+
+        <div class="card feature-toggle-card">
+          <div class="ft-top">
+            <div class="ft-icon emerald">▤</div>
+            <div class="ft-meta">
+              <div class="card-title">翻页时展开</div>
+              <div class="card-sub">按 - / = 翻页时展开多行候选框并高亮当前行，首行按 - 收起，无法翻页时按输入处理</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="chkExpandOnPage" onchange="setInputModeInstant('expand_on_page', this.checked)" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="mini-preview-bar">
+            <span class="mp-key">- / =</span>
+            <span class="mp-arrow">→</span>
+            <span class="mp-out">多行展开</span>
+          </div>
+        </div>
+
+        <div class="card feature-toggle-card">
+          <div class="ft-top">
+            <div class="ft-icon blue">符</div>
+            <div class="ft-meta">
+              <div class="card-title">输入过程中输入符号直接上屏</div>
+              <div class="card-sub">关闭时在输入过程中键入符号直接追加到输入串，不提前上屏</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="chkCommitOnSymbol" onchange="setInputModeInstant('commit_on_symbol_while_composing', this.checked)" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="mini-preview-bar">
+            <span class="mp-key">ni-</span>
+            <span class="mp-arrow">→</span>
+            <span class="mp-out">追加输入</span>
+          </div>
+        </div>
+
+        <div class="card feature-toggle-card">
+          <div class="ft-top">
+            <div class="ft-icon emerald">留</div>
+            <div class="ft-meta">
+              <div class="card-title">被中断时保留输入</div>
+              <div class="card-sub">切换窗口等异常中断时，关闭则清空输入，开启则保留原始拼音（不含自动分隔符，等同回车）</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="chkCommitRawOnInterrupt" onchange="setInputModeInstant('commit_raw_on_interrupt', this.checked)" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="mini-preview-bar">
+            <span class="mp-key">ni'hao</span>
+            <span class="mp-arrow">→</span>
+            <span class="mp-out">nihao</span>
+          </div>
+        </div>
       </div>
 
       <!-- Shortcut Keycaps Card -->

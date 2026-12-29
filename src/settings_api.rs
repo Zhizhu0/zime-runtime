@@ -28,6 +28,10 @@ pub trait PlatformSettingsHooks: Send + Sync {
         Err("当前平台前端未提供剪切板写入能力".to_string())
     }
 
+    fn copy_image_file(&self, _path: &std::path::Path) -> Result<(), String> {
+        Err("当前平台前端未提供图片剪切板写入能力".to_string())
+    }
+
     fn commit_text_to_target(&self, _text: &str) -> Result<(), String> {
         Err("当前平台前端未提供文本直接上屏能力".to_string())
     }
@@ -156,7 +160,7 @@ pub(crate) fn handle_http(
     if crate::skin_api::try_handle_skin_route(&mut stream, method, path, query, &body, &engine, &hooks) {
         return;
     }
-    if crate::toolbox_api::try_handle_toolbox_route(&mut stream, method, path, &body, &engine, &hooks) {
+    if crate::toolbox_api::try_handle_toolbox_route(&mut stream, method, path, query, &body, &engine, &hooks) {
         return;
     }
     let body_str = String::from_utf8_lossy(&body);
@@ -423,6 +427,24 @@ pub(crate) fn handle_http(
                         .and_then(|x| x.as_bool())
                     {
                         mgr.set_show_corrected_preedit(v);
+                    }
+                    if let Some(v) = parsed
+                        .get("expand_on_page")
+                        .and_then(|x| x.as_bool())
+                    {
+                        mgr.set_expand_on_page(v);
+                    }
+                    if let Some(v) = parsed
+                        .get("commit_on_symbol_while_composing")
+                        .and_then(|x| x.as_bool())
+                    {
+                        mgr.set_commit_on_symbol_while_composing(v);
+                    }
+                    if let Some(v) = parsed
+                        .get("commit_raw_on_interrupt")
+                        .and_then(|x| x.as_bool())
+                    {
+                        mgr.set_commit_raw_on_interrupt(v);
                     }
                     Ok(())
                 });
@@ -1417,6 +1439,9 @@ fn input_state_snapshot(engine: &SharedRuntime) -> serde_json::Value {
             "script_mode": inp.script_mode,
             "inline_setting_candidates": inp.inline_setting_candidates,
             "show_corrected_preedit": inp.show_corrected_preedit,
+            "expand_on_page": inp.expand_on_page,
+            "commit_on_symbol_while_composing": inp.commit_on_symbol_while_composing,
+            "commit_raw_on_interrupt": inp.commit_raw_on_interrupt,
             "passthrough": mgr.is_passthrough(),
             "mode_badge": mgr.active_mode_badge(),
             "loading": mgr.is_loading(),
@@ -1517,6 +1542,9 @@ fn handle_sse_stream(mut stream: TcpStream, engine: SharedRuntime) {
                                 "script_mode": inp.script_mode,
                                 "inline_setting_candidates": inp.inline_setting_candidates,
                                 "show_corrected_preedit": inp.show_corrected_preedit,
+                                "expand_on_page": inp.expand_on_page,
+                                "commit_on_symbol_while_composing": inp.commit_on_symbol_while_composing,
+                                "commit_raw_on_interrupt": inp.commit_raw_on_interrupt,
                                 "passthrough": mgr.is_passthrough(),
                                 "mode_badge": mgr.active_mode_badge(),
                             }
@@ -1541,6 +1569,9 @@ fn handle_sse_stream(mut stream: TcpStream, engine: SharedRuntime) {
                                 "script_mode": inp.script_mode,
                                 "inline_setting_candidates": inp.inline_setting_candidates,
                                 "show_corrected_preedit": inp.show_corrected_preedit,
+                                "expand_on_page": inp.expand_on_page,
+                                "commit_on_symbol_while_composing": inp.commit_on_symbol_while_composing,
+                                "commit_raw_on_interrupt": inp.commit_raw_on_interrupt,
                                 "passthrough": mgr.is_passthrough(),
                                 "mode_badge": mgr.active_mode_badge(),
                             }

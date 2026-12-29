@@ -103,6 +103,22 @@ pub struct InputSettings {
     /// rewritten as corrections. Default: `true`.
     #[serde(default = "default_true")]
     pub show_corrected_preedit: bool,
+    /// When enabled, paging expands the candidate window into a multi-row grid with the active
+    /// row highlighted. Pressing page-up on the first expanded row collapses back to single-row.
+    /// Default: `false`.
+    #[serde(default)]
+    pub expand_on_page: bool,
+    /// When enabled, pressing an unmapped/direct punctuation symbol while composing immediately
+    /// commits the active candidate followed by the symbol. When disabled (default), the symbol
+    /// is appended directly into the active composition stream without committing.
+    #[serde(default)]
+    pub commit_on_symbol_while_composing: bool,
+    /// When enabled, if an active composition is interrupted abnormally (e.g. switching windows or
+    /// losing focus), keep the raw typed pinyin without auto-inserted syllable separators
+    /// (preserving user-typed separators, equivalent to pressing Enter). When disabled (default),
+    /// clear the interrupted composition cleanly.
+    #[serde(default)]
+    pub commit_raw_on_interrupt: bool,
     /// Configurable shortcuts for mode switching.
     #[serde(default)]
     pub shortcuts: ShortcutSettings,
@@ -118,6 +134,9 @@ impl Default for InputSettings {
             inline_setting_candidates: true,
             shuangpin_show_full_pinyin: false,
             show_corrected_preedit: true,
+            expand_on_page: false,
+            commit_on_symbol_while_composing: false,
+            commit_raw_on_interrupt: false,
             shortcuts: ShortcutSettings::default(),
         }
     }

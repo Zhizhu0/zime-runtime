@@ -14,6 +14,41 @@
   --danger: #f87171;
   --ok: #34d399;
   --radius: 8px;
+  --stage-bg: #0b0d13;
+  --stage-dot: rgba(255, 255, 255, 0.055);
+  --card-bg: rgba(255, 255, 255, 0.015);
+  --card-border: rgba(255, 255, 255, 0.05);
+  --input-focus-bg: #1d2230;
+  --json-bg: #0d1017;
+  --json-fg: #cbd5e1;
+  --tab-active-fg: #ffffff;
+  --ptab-active-fg: #c7d2fe;
+}
+
+body[data-theme="light"] {
+  --bg: #f1f5f9;
+  --panel: #ffffff;
+  --panel-2: #f8fafc;
+  --panel-3: #e2e8f0;
+  --border: rgba(15, 23, 42, 0.09);
+  --border-strong: rgba(15, 23, 42, 0.16);
+  --text: #0f172a;
+  --text-dim: #475569;
+  --muted: #64748b;
+  --accent: #4f46e5;
+  --accent-soft: rgba(79, 70, 229, 0.11);
+  --accent-hover: #4338ca;
+  --danger: #dc2626;
+  --ok: #059669;
+  --stage-bg: #e9eef5;
+  --stage-dot: rgba(15, 23, 42, 0.09);
+  --card-bg: rgba(255, 255, 255, 0.55);
+  --card-border: rgba(15, 23, 42, 0.10);
+  --input-focus-bg: #ffffff;
+  --json-bg: #f8fafc;
+  --json-fg: #1e293b;
+  --tab-active-fg: #0f172a;
+  --ptab-active-fg: #4338ca;
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -79,7 +114,7 @@ input[type="number"] { -moz-appearance: textfield; }
   font-size: 12px; font-weight: 600; transition: .15s;
 }
 .se-tab:hover { color: var(--text); }
-.se-tab.active { background: var(--panel-3); color: #fff; box-shadow: 0 1px 3px rgba(0,0,0,0.35); }
+.se-tab.active { background: var(--panel-3); color: var(--tab-active-fg); box-shadow: 0 1px 3px rgba(0,0,0,0.18); }
 
 /* ===== Custom form controls ===== */
 .se-input, .se-select, .se-textarea {
@@ -96,10 +131,10 @@ input[type="number"] { -moz-appearance: textfield; }
   outline: none;
   transition: border-color .15s, background .15s;
 }
-.se-input:hover, .se-select:hover { border-color: rgba(255,255,255,0.22); }
+.se-input:hover, .se-select:hover { border-color: var(--border-strong); }
 .se-input:focus, .se-select:focus, .se-textarea:focus {
   border-color: var(--accent);
-  background: #1d2230;
+  background: var(--input-focus-bg);
   box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.16);
 }
 .se-textarea { height: auto; padding: 7px 8px; resize: vertical; font-family: "Cascadia Code", Consolas, monospace; line-height: 1.45; }
@@ -212,7 +247,7 @@ input[type="number"] { -moz-appearance: textfield; }
   padding: 0 8px; white-space: nowrap; transition: .15s; font-family: inherit;
 }
 .se-seg-btn:hover { color: var(--text); }
-.se-seg-btn.active { background: var(--panel-3); color: #fff; }
+.se-seg-btn.active { background: var(--panel-3); color: var(--tab-active-fg); }
 
 /* ===== Workspace Grid ===== */
 .se-workspace {
@@ -239,7 +274,7 @@ input[type="number"] { -moz-appearance: textfield; }
   cursor: pointer; border-bottom: 2px solid transparent; transition: .15s;
 }
 .se-ptab:hover { color: var(--text-dim); }
-.se-ptab.active { color: #c7d2fe; border-bottom-color: var(--accent); }
+.se-ptab.active { color: var(--ptab-active-fg); border-bottom-color: var(--accent); }
 
 .se-pane { display: none; flex: 1; overflow-y: auto; overflow-x: hidden; padding: 10px; }
 .se-pane.active { display: block; }
@@ -316,8 +351,8 @@ input[type="number"] { -moz-appearance: textfield; }
 .se-stage {
   flex: 1; position: relative; display: flex; align-items: center; justify-content: center;
   overflow: auto; padding: 36px;
-  background-color: #0b0d13;
-  background-image: radial-gradient(rgba(255,255,255,0.055) 1px, transparent 1px);
+  background-color: var(--stage-bg);
+  background-image: radial-gradient(var(--stage-dot) 1px, transparent 1px);
   background-size: 18px 18px;
 }
 .se-stage-hint {
@@ -332,8 +367,8 @@ input[type="number"] { -moz-appearance: textfield; }
   position: relative;
   display: flex; flex-direction: column; align-items: center; gap: 12px;
   padding: 28px 34px; border-radius: 14px;
-  background: rgba(255,255,255,0.015);
-  border: 1px solid rgba(255,255,255,0.05);
+  background: var(--card-bg);
+  border: 1px solid var(--card-border);
 }
 .se-canvas-badge {
   position: absolute; top: -11px; left: 12px;
@@ -399,7 +434,7 @@ input[type="number"] { -moz-appearance: textfield; }
 .se-valid-ok { color: var(--ok); font-size: 11px; font-weight: 600; }
 .se-valid-err { color: var(--danger); font-size: 11px; font-weight: 600; }
 #jsonEditor {
-  flex: 1; background: #0d1017; color: #cbd5e1; border: none; padding: 8px 12px;
+  flex: 1; background: var(--json-bg); color: var(--json-fg); border: none; padding: 8px 12px;
   font-family: "Cascadia Code", Consolas, monospace; font-size: 11.5px; resize: none; outline: none;
 }
 

@@ -28,7 +28,7 @@ pub use loader::{AssetLoader, LoadedAssets};
 pub use phase3_ai::{NlmAsyncResult, Phase3AiStatus, Phase3NlmEngine};
 pub use runtime::{
     CandidateAction, CandidateViewState, KeyOutcome, PreloadedRuntime, RuntimeEvent, RuntimeTouch,
-    SharedRuntime, UiCandidate, UiSegment, ZimeRuntime, PAGE_SIZE,
+    SharedRuntime, UiCandidate, UiSegment, ZimeRuntime, EXPANDED_MAX_ROWS, PAGE_SIZE,
 };
 pub use settings_api::{
     start_settings_http_server, NoopSettingsHooks, PlatformSettingsHooks, PREFERRED_SETTINGS_PORT,
@@ -39,8 +39,8 @@ pub use skin::{
     SkinTokens, SkinValidationReport, SurfaceDef, WidgetPackage, DEFAULT_SKIN_ID,
 };
 pub use toolbox::{
-    CalcHistoryItem, ClipboardItem, ClipboardKind, QuickPhrase, SymbolCategory, ToolboxSnapshot,
-    ToolboxStore, ToolboxTab,
+    CalcHistoryItem, ClipboardItem, ClipboardKind, ClipboardSettings, ClipboardSortMode,
+    QuickPhrase, SymbolCategory, ToolboxSnapshot, ToolboxStore, ToolboxTab,
 };
 pub use typing_stats::{
     DailyStatsPoint, DailyTypingBucket, DeviceTypingStats, TypingStatsFile, TypingStatsSnapshot,

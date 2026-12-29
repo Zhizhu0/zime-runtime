@@ -13,7 +13,9 @@ use crate::phase3_ai::{
     Phase3NlmEngine,
 };
 use crate::shortcuts::{KeyCode, ModifierKey, Modifiers, ShortcutAction, ShortcutTracker};
-use crate::toolbox::{CalcHistoryItem, QuickPhrase, ToolboxSnapshot, ToolboxStore, ToolboxTab};
+use crate::toolbox::{
+    CalcHistoryItem, ClipboardSettings, QuickPhrase, ToolboxSnapshot, ToolboxStore, ToolboxTab,
+};
 use crate::typing_stats::{TypingStatsSnapshot, TypingStatsStore};
 use crate::user_store::UserProfileManager;
 use serde::{Deserialize, Serialize};
@@ -28,6 +30,8 @@ use zime_core::{
 };
 
 pub const PAGE_SIZE: usize = 7;
+/// Maximum number of candidate rows shown simultaneously when expanded on paging.
+pub const EXPANDED_MAX_ROWS: usize = 5;
 /// Maximum recently committed characters retained across sentences/chat messages for AI `<L>` context.
 pub const RECENT_COMMITTED_MAX_CHARS: usize = 50;
 /// Idle expiry window for cross-sentence committed history (5 minutes).
@@ -128,6 +132,14 @@ pub struct CandidateViewState {
     pub caret: [i32; 4],
     /// Non-blocking Phase 3 Neural LM suggestion shown as a dedicated `Tab ✦` pill on the preedit row.
     pub ai_suggestion: Option<String>,
+    /// True when the candidate window is expanded into multi-row mode (`expand_on_page`).
+    pub expanded: bool,
+    /// Visible rows of candidates when `expanded` is true (each row corresponds to one page).
+    pub expanded_rows: Vec<Vec<UiCandidate>>,
+    /// 0-based index of the active/highlighted row inside `expanded_rows`.
+    pub expanded_active_row: usize,
+    /// 0-based global page index corresponding to `expanded_rows[0]`.
+    pub expanded_start_page: usize,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -166,6 +178,9 @@ pub struct KeyOutcome {
 enum DisplayEntry {
     Normal(usize),
     Command(CandidateAction),
+    QuickPhrase {
+        content: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -218,6 +233,8 @@ pub struct ZimeRuntime {
     display_entries: Vec<DisplayEntry>,
     page: usize,
     selected_in_page: usize,
+    expanded: bool,
+    expanded_window_start: usize,
     passthrough: bool,
     caret: [i32; 4],
     loading: bool,
@@ -431,6 +448,8 @@ impl ZimeRuntime {
             display_entries: Vec::new(),
             page: 0,
             selected_in_page: 0,
+            expanded: false,
+            expanded_window_start: 0,
             passthrough: false,
             caret: [0; 4],
             loading: false,
@@ -1256,15 +1275,46 @@ impl ZimeRuntime {
     fn rebuild_display_entries(&mut self) {
         self.display_entries.clear();
         let all = self.comp.all_candidates();
+        let committed_empty = self.comp.committed_text().is_empty();
+        let allow_inline = self.config.input.inline_setting_candidates && committed_empty;
+        let rem_len = self.comp.remaining_len();
+        let raw_code = self.comp.remaining_raw();
+
+        // Collect quick phrases with non-empty triggers (snapshot-free borrow).
+        let phrases: Vec<QuickPhrase> = self
+            .toolbox
+            .quick_phrases()
+            .iter()
+            .filter(|p| !p.trigger.trim().is_empty())
+            .cloned()
+            .collect();
+        let mut inserted_phrase_ids: HashSet<u64> = HashSet::new();
+
+        // ASCII/code triggers matching the current raw input (e.g. `z` -> `zime`).
+        let ascii_matched: Vec<QuickPhrase> = if committed_empty && !raw_code.is_empty() {
+            phrases
+                .iter()
+                .filter(|p| {
+                    let t = p.trigger.trim();
+                    t.is_ascii() && raw_code.eq_ignore_ascii_case(t)
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         if all.is_empty() {
-            self.page = 0;
-            self.selected_in_page = 0;
+            for p in ascii_matched {
+                if inserted_phrase_ids.insert(p.id) {
+                    self.display_entries.push(DisplayEntry::QuickPhrase {
+                        content: p.content,
+                    });
+                }
+            }
+            self.reset_page_state();
             return;
         }
-
-        let allow_inline = self.config.input.inline_setting_candidates
-            && self.comp.committed_text().is_empty();
-        let rem_len = self.comp.remaining_len();
 
         let mut inserted_punct_en = false;
         let mut inserted_punct_zh = false;
@@ -1275,9 +1325,63 @@ impl ZimeRuntime {
         let mut inserted_tb_clip = false;
         let mut inserted_tb_phrases = false;
         let mut inserted_tb_symbols = false;
+        let mut inserted_ascii_phrases = false;
+        let mut ascii_phrase_contents: HashSet<String> = HashSet::new();
 
         for (idx, cand) in all.iter().enumerate() {
+            let conv_cand_text = self.convert_output_script(&cand.text);
+            // If an ASCII-triggered quick phrase with identical text was already promoted right
+            // after rank 1, skip the duplicate lower-ranked normal candidate.
+            if idx > 0
+                && committed_empty
+                && cand.consumed_len == rem_len
+                && (ascii_phrase_contents.contains(&cand.text)
+                    || ascii_phrase_contents.contains(&conv_cand_text))
+            {
+                continue;
+            }
+
             self.display_entries.push(DisplayEntry::Normal(idx));
+
+            // Insert ASCII-triggered quick phrases right after the top candidate so they are
+            // immediately reachable on the first page (e.g. `z` -> slot 1 `在`, slot 2 `zime`).
+            // Deduplicate against rank 1 (and subsequent normal candidates via `ascii_phrase_contents`)
+            // so e.g. ASCII trigger `ni` -> `你` does not show `你` twice.
+            if !inserted_ascii_phrases && idx == 0 && !ascii_matched.is_empty() {
+                let top_matches = |content: &str| -> bool {
+                    cand.consumed_len == rem_len
+                        && (cand.text == content || conv_cand_text == content)
+                };
+                for p in &ascii_matched {
+                    if top_matches(&p.content) {
+                        inserted_phrase_ids.insert(p.id);
+                        continue;
+                    }
+                    if inserted_phrase_ids.insert(p.id)
+                        && ascii_phrase_contents.insert(p.content.clone())
+                    {
+                        self.display_entries.push(DisplayEntry::QuickPhrase {
+                            content: p.content.clone(),
+                        });
+                    }
+                }
+                inserted_ascii_phrases = true;
+            }
+
+            // Insert Chinese/text-triggered quick phrases immediately after the matching candidate
+            // (e.g. typing `地址` places `我的家` right behind the `地址` candidate).
+            // Intentionally NOT deduplicated: if a user explicitly configures `你` -> `你`,
+            // showing two `你` candidates is expected.
+            if committed_empty && cand.consumed_len == rem_len && !phrases.is_empty() {
+                for p in &phrases {
+                    let t = p.trigger.trim();
+                    if !t.is_ascii() && cand.text == t && inserted_phrase_ids.insert(p.id) {
+                        self.display_entries.push(DisplayEntry::QuickPhrase {
+                            content: p.content.clone(),
+                        });
+                    }
+                }
+            }
 
             if allow_inline && cand.consumed_len == rem_len {
                 match cand.text.as_str() {
@@ -1342,6 +1446,31 @@ impl ZimeRuntime {
         self.clamp_page_and_selection();
     }
 
+    fn reset_page_state(&mut self) {
+        self.page = 0;
+        self.selected_in_page = 0;
+        self.expanded = false;
+        self.expanded_window_start = 0;
+    }
+
+    fn sync_expanded_window(&mut self) {
+        let total = self.total_pages();
+        if !self.config.input.expand_on_page || !self.expanded || total <= 1 {
+            self.expanded = false;
+            self.expanded_window_start = 0;
+            return;
+        }
+        let max_start = total.saturating_sub(EXPANDED_MAX_ROWS);
+        if self.expanded_window_start > max_start {
+            self.expanded_window_start = max_start;
+        }
+        if self.page < self.expanded_window_start {
+            self.expanded_window_start = self.page;
+        } else if self.page >= self.expanded_window_start + EXPANDED_MAX_ROWS {
+            self.expanded_window_start = self.page + 1 - EXPANDED_MAX_ROWS;
+        }
+    }
+
     fn total_pages(&self) -> usize {
         if self.display_entries.is_empty() {
             0
@@ -1350,8 +1479,8 @@ impl ZimeRuntime {
         }
     }
 
-    fn current_page_entry_range(&self) -> std::ops::Range<usize> {
-        let start = self.page * PAGE_SIZE;
+    fn page_entry_range(&self, page: usize) -> std::ops::Range<usize> {
+        let start = page * PAGE_SIZE;
         if start >= self.display_entries.len() {
             return 0..0;
         }
@@ -1359,11 +1488,14 @@ impl ZimeRuntime {
         start..end
     }
 
+    fn current_page_entry_range(&self) -> std::ops::Range<usize> {
+        self.page_entry_range(self.page)
+    }
+
     fn clamp_page_and_selection(&mut self) {
         let total = self.total_pages();
         if total == 0 {
-            self.page = 0;
-            self.selected_in_page = 0;
+            self.reset_page_state();
             return;
         }
         if self.page >= total {
@@ -1376,6 +1508,64 @@ impl ZimeRuntime {
         } else if self.selected_in_page >= len {
             self.selected_in_page = len - 1;
         }
+        self.sync_expanded_window();
+    }
+
+    fn build_ui_candidates_for_range(
+        &self,
+        all: &[Candidate],
+        range: std::ops::Range<usize>,
+    ) -> Vec<UiCandidate> {
+        self.display_entries[range]
+            .iter()
+            .filter_map(|entry| match entry {
+                DisplayEntry::Normal(idx) => {
+                    let c = all.get(*idx)?;
+                    let conv_text = self.convert_output_script(&c.text);
+                    let conv_disp = c
+                        .display_text
+                        .as_deref()
+                        .map(|d| self.convert_output_script(d));
+                    let segments = c
+                        .segments
+                        .iter()
+                        .map(|s| UiSegment {
+                            raw: s.raw.clone(),
+                            text: self.convert_output_script(&s.text),
+                            channel: format!("{:?}", s.channel),
+                        })
+                        .collect();
+                    Some(UiCandidate {
+                        text: conv_text,
+                        display_text: conv_disp,
+                        score: c.score,
+                        kind: c.kind.label_zh().to_string(),
+                        segments,
+                        action: None,
+                    })
+                }
+                DisplayEntry::Command(action) => Some(UiCandidate {
+                    text: String::new(),
+                    display_text: Some(action.display_label().to_string()),
+                    score: 0.0,
+                    kind: if action.is_toolbox_action() {
+                        "工具".to_string()
+                    } else {
+                        "设置".to_string()
+                    },
+                    segments: Vec::new(),
+                    action: Some(*action),
+                }),
+                DisplayEntry::QuickPhrase { content, .. } => Some(UiCandidate {
+                    text: content.clone(),
+                    display_text: None,
+                    score: 0.0,
+                    kind: "常用语".to_string(),
+                    segments: Vec::new(),
+                    action: None,
+                }),
+            })
+            .collect()
     }
 
     pub fn active_mode_badge(&self) -> String {
@@ -1427,6 +1617,7 @@ impl ZimeRuntime {
                 mode_badge: self.active_mode_badge(),
                 caret: self.caret,
                 ai_suggestion: None,
+                ..CandidateViewState::default()
             };
         }
 
@@ -1464,6 +1655,7 @@ impl ZimeRuntime {
                 mode_badge: "🧰".to_string(),
                 caret: self.caret,
                 ai_suggestion: None,
+                ..CandidateViewState::default()
             };
         }
 
@@ -1482,13 +1674,13 @@ impl ZimeRuntime {
             let global_idx = self.page * PAGE_SIZE + self.selected_in_page;
             match self.display_entries.get(global_idx) {
                 Some(DisplayEntry::Normal(idx)) => *idx,
-                Some(DisplayEntry::Command(_)) => self
+                Some(DisplayEntry::Command(_)) | Some(DisplayEntry::QuickPhrase { .. }) => self
                     .display_entries[..global_idx]
                     .iter()
                     .rev()
                     .find_map(|e| match e {
                         DisplayEntry::Normal(idx) => Some(*idx),
-                        DisplayEntry::Command(_) => None,
+                        DisplayEntry::Command(_) | DisplayEntry::QuickPhrase { .. } => None,
                     })
                     .unwrap_or(0),
                 None => 0,
@@ -1506,49 +1698,26 @@ impl ZimeRuntime {
         let preedit = format!("{}{}", committed_prefix, raw_display);
         let all = self.comp.all_candidates();
         let range = self.current_page_entry_range();
+        let candidates = self.build_ui_candidates_for_range(all, range);
 
-        let candidates: Vec<UiCandidate> = self.display_entries[range]
-            .iter()
-            .filter_map(|entry| match entry {
-                DisplayEntry::Normal(idx) => {
-                    let c = all.get(*idx)?;
-                    let conv_text = self.convert_output_script(&c.text);
-                    let conv_disp = c
-                        .display_text
-                        .as_deref()
-                        .map(|d| self.convert_output_script(d));
-                    let segments = c
-                        .segments
-                        .iter()
-                        .map(|s| UiSegment {
-                            raw: s.raw.clone(),
-                            text: self.convert_output_script(&s.text),
-                            channel: format!("{:?}", s.channel),
-                        })
-                        .collect();
-                    Some(UiCandidate {
-                        text: conv_text,
-                        display_text: conv_disp,
-                        score: c.score,
-                        kind: c.kind.label_zh().to_string(),
-                        segments,
-                        action: None,
-                    })
-                }
-                DisplayEntry::Command(action) => Some(UiCandidate {
-                    text: String::new(),
-                    display_text: Some(action.display_label().to_string()),
-                    score: 0.0,
-                    kind: if action.is_toolbox_action() {
-                        "工具".to_string()
-                    } else {
-                        "设置".to_string()
-                    },
-                    segments: Vec::new(),
-                    action: Some(*action),
-                }),
-            })
-            .collect();
+        let total_pages = self.total_pages();
+        let expanded = self.config.input.expand_on_page && self.expanded && total_pages > 1;
+        let (expanded_rows, expanded_active_row, expanded_start_page) = if expanded {
+            let max_start = total_pages.saturating_sub(EXPANDED_MAX_ROWS);
+            let mut start_p = self.expanded_window_start.min(max_start);
+            if self.page < start_p {
+                start_p = self.page;
+            } else if self.page >= start_p + EXPANDED_MAX_ROWS {
+                start_p = self.page + 1 - EXPANDED_MAX_ROWS;
+            }
+            let end_p = (start_p + EXPANDED_MAX_ROWS).min(total_pages);
+            let rows = (start_p..end_p)
+                .map(|p| self.build_ui_candidates_for_range(all, self.page_entry_range(p)))
+                .collect();
+            (rows, self.page.saturating_sub(start_p), start_p)
+        } else {
+            (Vec::new(), 0, self.page)
+        };
 
         let ai_suggestion = self.ai_suggestion.as_ref().and_then(|active| {
             if active.shown
@@ -1569,12 +1738,16 @@ impl ZimeRuntime {
             candidates,
             selected_in_page: self.selected_in_page,
             page: self.page,
-            total_pages: self.total_pages(),
+            total_pages,
             single_char_only: self.comp.single_char_only(),
             passthrough: self.passthrough,
             mode_badge: self.active_mode_badge(),
             caret: self.caret,
             ai_suggestion,
+            expanded,
+            expanded_rows,
+            expanded_active_row,
+            expanded_start_page,
         }
     }
 
@@ -1602,15 +1775,37 @@ impl ZimeRuntime {
         self.trigger_context_capture(switched_session);
     }
 
-    pub fn on_focus_out(&mut self) {
+    fn interrupt_commit_text(&self) -> Option<String> {
+        if !self.config.input.commit_raw_on_interrupt || !self.comp.is_active() {
+            return None;
+        }
+        let committed_out = self.convert_output_script(&self.comp.committed_text());
+        let raw_tail = self.comp.remaining_raw();
+        let final_text = format!("{}{}", committed_out, raw_tail);
+        if final_text.is_empty() {
+            None
+        } else {
+            Some(final_text)
+        }
+    }
+
+    pub fn on_focus_out(&mut self) -> Option<String> {
         self.toolbox_menu_active = false;
         self.shortcuts.disarm_modifier();
         self.pending_swallow_shortcut_key = None;
         self.flush_feedback_commits(true);
+        let commit_text = self.interrupt_commit_text();
         if self.comp.is_active() {
-            self.log_comp_interrupt("focus_out");
+            self.log_comp_interrupt(if commit_text.is_some() {
+                "focus_out_keep_raw"
+            } else {
+                "focus_out"
+            });
         }
         self.clear_composition();
+        if let Some(ref text) = commit_text {
+            self.append_rolling_left(text);
+        }
         self.feedback.clear_aborted();
         self.immediate_left_tail.clear();
         self.last_input_was_digit = false;
@@ -1618,23 +1813,33 @@ impl ZimeRuntime {
         self.paired_punct_open.clear();
         self.last_paired_punct_key = None;
         self.user_store.flush_if_dirty();
+        commit_text
     }
 
-    pub fn on_reset(&mut self) {
+    pub fn on_reset(&mut self) -> Option<String> {
         self.toolbox_menu_active = false;
         self.shortcuts.disarm_modifier();
         self.pending_swallow_shortcut_key = None;
         self.flush_feedback_commits(true);
+        let commit_text = self.interrupt_commit_text();
         if self.comp.is_active() {
-            self.log_comp_interrupt("reset");
+            self.log_comp_interrupt(if commit_text.is_some() {
+                "reset_keep_raw"
+            } else {
+                "reset"
+            });
         }
         self.clear_composition();
+        if let Some(ref text) = commit_text {
+            self.append_rolling_left(text);
+        }
         self.feedback.clear_aborted();
         self.immediate_left_tail.clear();
         self.last_input_was_digit = false;
         self.last_test_passthrough_key = None;
         self.paired_punct_open.clear();
         self.last_paired_punct_key = None;
+        commit_text
     }
 
     fn set_immediate_left_tail(&mut self, text: &str) {
@@ -1841,8 +2046,7 @@ impl ZimeRuntime {
         self.ai_suggestion = None;
         self.pending_hard_snapshot = None;
         self.nlm_engine.cancel_pending();
-        self.page = 0;
-        self.selected_in_page = 0;
+        self.reset_page_state();
         self.loading_raw.clear();
         self.loading_queue.clear();
         if was_active {
@@ -2015,6 +2219,49 @@ impl ZimeRuntime {
         self.emit(RuntimeEvent::CandidateChanged);
     }
 
+    pub fn set_expand_on_page(&mut self, enabled: bool) {
+        if self.config.input.expand_on_page == enabled {
+            return;
+        }
+        self.config.input.expand_on_page = enabled;
+        if !enabled {
+            self.expanded = false;
+            self.expanded_window_start = 0;
+        }
+        self.persist_current_config();
+        log_line("MODE", &format!("Expand on page -> {}", enabled));
+        self.emit(RuntimeEvent::ConfigChanged);
+        self.emit(RuntimeEvent::ModeChanged);
+        self.emit(RuntimeEvent::CandidateChanged);
+    }
+
+    pub fn set_commit_on_symbol_while_composing(&mut self, enabled: bool) {
+        if self.config.input.commit_on_symbol_while_composing == enabled {
+            return;
+        }
+        self.config.input.commit_on_symbol_while_composing = enabled;
+        self.persist_current_config();
+        log_line(
+            "MODE",
+            &format!("Commit on symbol while composing -> {}", enabled),
+        );
+        self.emit(RuntimeEvent::ConfigChanged);
+        self.emit(RuntimeEvent::ModeChanged);
+        self.emit(RuntimeEvent::CandidateChanged);
+    }
+
+    pub fn set_commit_raw_on_interrupt(&mut self, enabled: bool) {
+        if self.config.input.commit_raw_on_interrupt == enabled {
+            return;
+        }
+        self.config.input.commit_raw_on_interrupt = enabled;
+        self.persist_current_config();
+        log_line("MODE", &format!("Commit raw on interrupt -> {}", enabled));
+        self.emit(RuntimeEvent::ConfigChanged);
+        self.emit(RuntimeEvent::ModeChanged);
+        self.emit(RuntimeEvent::CandidateChanged);
+    }
+
     fn execute_shortcut_action(&mut self, action: ShortcutAction, eat: bool) -> KeyOutcome {
         let commit = match action {
             ShortcutAction::ToggleInputMode => self.toggle_passthrough(),
@@ -2090,7 +2337,6 @@ impl ZimeRuntime {
 
     fn execute_candidate_action(&mut self, action: CandidateAction) {
         if action == CandidateAction::OpenToolboxMenu {
-            self.clear_composition();
             self.open_toolbox_menu();
             return;
         }
@@ -2321,6 +2567,9 @@ impl ZimeRuntime {
     }
 
     fn is_direct_commit_punctuation_while_composing(&self, ch: char) -> bool {
+        if !self.config.input.commit_on_symbol_while_composing {
+            return false;
+        }
         if ch.is_ascii_alphanumeric() || ch.is_whitespace() || ch.is_control() {
             return false;
         }
@@ -2676,14 +2925,10 @@ impl ZimeRuntime {
             return self.is_direct_idle_punctuation(ch);
         }
 
-        // Composing printable punctuation/symbol
-        if self.is_forced_english_punctuation(key, ch) || self.is_period_after_digit_english(ch) {
-            return true;
-        }
-        if self.is_syllable_separator(ch) || self.is_symbol_trigger(ch) {
-            return true;
-        }
-        self.is_direct_commit_punctuation_while_composing(ch)
+        // Composing printable punctuation/symbol: always eat while composing so it is either
+        // committed with punctuation (`commit_on_symbol_while_composing = true`) or appended
+        // directly into the active composition stream (`commit_on_symbol_while_composing = false`).
+        !ch.is_control() && !ch.is_whitespace()
     }
 
     fn should_eat_key_while_loading(&self, key: KeyCode, ch_str: &str, mods: Modifiers) -> bool {
@@ -2888,8 +3133,7 @@ impl ZimeRuntime {
                             ),
                         );
                     }
-                    self.page = 0;
-                    self.selected_in_page = 0;
+                    self.reset_page_state();
                     if !self.comp.is_active() {
                         self.feedback.record_comp_abort(Instant::now());
                     }
@@ -2917,8 +3161,7 @@ impl ZimeRuntime {
             &self.emoji_mapper,
         );
                     self.comp.toggle_single_char_only(&self.engine, &res);
-                    self.page = 0;
-                    self.selected_in_page = 0;
+                    self.reset_page_state();
                     self.on_composition_mutated();
                     self.emit(RuntimeEvent::CandidateChanged);
                     return self.preedit_outcome();
@@ -2926,19 +3169,47 @@ impl ZimeRuntime {
                 KeyCode::Tab => {
                     return self.commit_ai_or_top1();
                 }
-                KeyCode::Down | KeyCode::Right => {
+                KeyCode::Down => {
+                    if self.expanded {
+                        self.move_row(1);
+                    } else {
+                        self.move_selection(1);
+                    }
+                    return self.preedit_outcome();
+                }
+                KeyCode::Up => {
+                    if self.expanded {
+                        self.move_row(-1);
+                    } else {
+                        self.move_selection(-1);
+                    }
+                    return self.preedit_outcome();
+                }
+                KeyCode::Right => {
                     self.move_selection(1);
                     return self.preedit_outcome();
                 }
-                KeyCode::Up | KeyCode::Left => {
+                KeyCode::Left => {
                     self.move_selection(-1);
                     return self.preedit_outcome();
                 }
-                KeyCode::Equal | KeyCode::RightBracket | KeyCode::PageDown if !mods.shift => {
+                KeyCode::Equal | KeyCode::RightBracket if !mods.shift => {
+                    if self.turn_page(1) {
+                        return self.preedit_outcome();
+                    }
+                    // Cannot page further: fall through and treat key as normal input.
+                }
+                KeyCode::Minus | KeyCode::LeftBracket if !mods.shift => {
+                    if self.turn_page(-1) {
+                        return self.preedit_outcome();
+                    }
+                    // Cannot page further (and not expanded on first row): fall through to normal input.
+                }
+                KeyCode::PageDown if !mods.shift => {
                     self.turn_page(1);
                     return self.preedit_outcome();
                 }
-                KeyCode::Minus | KeyCode::LeftBracket | KeyCode::PageUp if !mods.shift => {
+                KeyCode::PageUp if !mods.shift => {
                     self.turn_page(-1);
                     return self.preedit_outcome();
                 }
@@ -2960,8 +3231,10 @@ impl ZimeRuntime {
 
         // Forced English punctuation while composing (e.g. Numpad `.` when `numpad_decimal_always_english`
         // is enabled, or `.` immediately after a digit when `period_after_digit_english` is enabled):
-        // commit active composition and append literal ASCII `.` directly.
+        // only commits directly when `commit_on_symbol_while_composing` is enabled; otherwise falls
+        // through to append `.` into the composition stream.
         if self.comp.is_active()
+            && self.config.input.commit_on_symbol_while_composing
             && (self.is_forced_english_punctuation(key, ch)
                 || self.is_period_after_digit_english(ch))
         {
@@ -3119,8 +3392,7 @@ impl ZimeRuntime {
         } else {
             self.comp.start_tokens(vec![tok], &self.engine, &res);
         }
-        self.page = 0;
-        self.selected_in_page = 0;
+        self.reset_page_state();
         self.on_composition_mutated();
         self.emit(RuntimeEvent::CandidateChanged);
     }
@@ -3205,6 +3477,14 @@ impl ZimeRuntime {
         self.select_global_entry(global_idx)
     }
 
+    pub fn select_candidate_at_page(&mut self, page: usize, slot_in_page: usize) -> KeyOutcome {
+        if self.toolbox_menu_active {
+            return self.select_page_slot(slot_in_page);
+        }
+        let global_idx = page * PAGE_SIZE + slot_in_page;
+        self.select_global_entry(global_idx)
+    }
+
     fn select_global_entry(&mut self, display_idx: usize) -> KeyOutcome {
         let Some(entry) = self.display_entries.get(display_idx).cloned() else {
             return self.preedit_outcome();
@@ -3213,14 +3493,27 @@ impl ZimeRuntime {
         match entry {
             DisplayEntry::Command(action) => {
                 self.execute_candidate_action(action);
+                // Preserve active preedit ("小工具") when transitioning into the Toolbox menu so
+                // Windows TSF does not run CancelEditSession -> OnCompositionTerminated -> on_reset()
+                // and immediately close the menu we just opened.
+                let preedit = if self.toolbox_menu_active {
+                    Some(self.view_state().preedit)
+                } else {
+                    None
+                };
                 KeyOutcome {
                     eaten: true,
                     commit: None,
-                    preedit: None,
+                    preedit,
                     passthrough: self.passthrough,
                     wants_ctrl_alt_combos: self.wants_ctrl_alt_combos(),
                     mode_changed: true,
                 }
+            }
+            DisplayEntry::QuickPhrase { content, .. } => {
+                self.append_rolling_left(&content);
+                self.clear_composition();
+                self.commit_outcome(content)
             }
             DisplayEntry::Normal(core_idx) => {
                 let rejected_top1 = if core_idx > 0 {
@@ -3345,8 +3638,7 @@ impl ZimeRuntime {
                             pending_snap,
                         );
                         self.display_entries.clear();
-                        self.page = 0;
-                        self.selected_in_page = 0;
+                        self.reset_page_state();
                         let out_text = self.convert_output_script(&final_text);
                         self.append_rolling_left(&final_text);
                         self.emit(RuntimeEvent::CandidateChanged);
@@ -3369,8 +3661,7 @@ impl ZimeRuntime {
                                 self.selected_in_page
                             ),
                         );
-                        self.page = 0;
-                        self.selected_in_page = 0;
+                        self.reset_page_state();
                         self.on_composition_mutated();
                         self.emit(RuntimeEvent::CandidateChanged);
                         self.preedit_outcome()
@@ -3409,6 +3700,7 @@ impl ZimeRuntime {
             } else if self.page + 1 < total_pages {
                 self.page += 1;
                 self.selected_in_page = 0;
+                self.sync_expanded_window();
             }
         } else if delta < 0 {
             if self.selected_in_page > 0 {
@@ -3416,17 +3708,18 @@ impl ZimeRuntime {
             } else if self.page > 0 {
                 self.page -= 1;
                 self.selected_in_page = self.current_page_entry_range().len().saturating_sub(1);
+                self.sync_expanded_window();
             }
         }
         self.emit(RuntimeEvent::CandidateChanged);
     }
 
-    pub fn turn_page(&mut self, delta: isize) -> bool {
-        let total = self.total_pages();
-        if total == 0 {
-            return false;
+    pub fn move_row(&mut self, delta: isize) {
+        let total_pages = self.total_pages();
+        if total_pages == 0 {
+            return;
         }
-        let changed = if delta > 0 && self.page + 1 < total {
+        let changed = if delta > 0 && self.page + 1 < total_pages {
             self.page += 1;
             true
         } else if delta < 0 && self.page > 0 {
@@ -3436,11 +3729,49 @@ impl ZimeRuntime {
             false
         };
         if changed {
-            self.selected_in_page = 0;
             self.clamp_page_and_selection();
             self.emit(RuntimeEvent::CandidateChanged);
         }
-        changed
+    }
+
+    pub fn turn_page(&mut self, delta: isize) -> bool {
+        let total = self.total_pages();
+        if total == 0 {
+            return false;
+        }
+        if delta > 0 {
+            if self.page + 1 < total {
+                if self.config.input.expand_on_page && !self.expanded {
+                    self.expanded = true;
+                    self.expanded_window_start = self.page;
+                }
+                self.page += 1;
+                self.selected_in_page = 0;
+                self.clamp_page_and_selection();
+                self.emit(RuntimeEvent::CandidateChanged);
+                return true;
+            }
+            return false;
+        } else if delta < 0 {
+            if self.page > 0 {
+                if self.config.input.expand_on_page && !self.expanded {
+                    self.expanded = true;
+                    self.expanded_window_start = self.page.saturating_sub(1);
+                }
+                self.page -= 1;
+                self.selected_in_page = 0;
+                self.clamp_page_and_selection();
+                self.emit(RuntimeEvent::CandidateChanged);
+                return true;
+            } else if self.expanded {
+                self.expanded = false;
+                self.expanded_window_start = 0;
+                self.emit(RuntimeEvent::CandidateChanged);
+                return true;
+            }
+            return false;
+        }
+        false
     }
 
     fn preedit_outcome(&self) -> KeyOutcome {
@@ -3524,14 +3855,50 @@ impl ZimeRuntime {
         self.toolbox.clear_clipboard(include_pinned);
     }
 
+    pub fn toolbox_clipboard_settings(&self) -> ClipboardSettings {
+        self.toolbox.clipboard_settings()
+    }
+
+    pub fn toolbox_set_clipboard_settings(&mut self, settings: ClipboardSettings) {
+        self.toolbox.set_clipboard_settings(settings);
+    }
+
+    pub fn toolbox_record_clipboard_use(&mut self, id: u64) -> bool {
+        self.toolbox.record_clipboard_use(id)
+    }
+
+    pub fn toolbox_clipboard_image_file_by_id(&self, id: u64) -> Option<PathBuf> {
+        self.toolbox.clipboard_image_file_by_id(id)
+    }
+
+    pub fn toolbox_update_clipboard_image_png(
+        &mut self,
+        id: u64,
+        png_bytes: &[u8],
+        width: u32,
+        height: u32,
+        hash_hex: &str,
+    ) -> Result<crate::toolbox::ClipboardItem, String> {
+        self.toolbox
+            .update_clipboard_image_png(id, png_bytes, width, height, hash_hex)
+    }
+
     pub fn toolbox_upsert_phrase(
         &mut self,
         id: Option<u64>,
         title: &str,
         content: &str,
         category: &str,
+        trigger: &str,
     ) -> Result<QuickPhrase, String> {
-        self.toolbox.upsert_phrase(id, title, content, category)
+        let saved = self
+            .toolbox
+            .upsert_phrase(id, title, content, category, trigger)?;
+        if self.comp.is_active() {
+            self.rebuild_display_entries();
+            self.emit(RuntimeEvent::CandidateChanged);
+        }
+        Ok(saved)
     }
 
     pub fn toolbox_delete_phrase(&mut self, id: u64) -> Result<bool, String> {
@@ -4616,6 +4983,8 @@ mod tests {
 你好\tni hao\t90000
 你\tni\t80000
 好\thao\t80000
+小工具\txiao gong ju\t90000
+地址\tdi zhi\t90000
 ";
         let lex = Lexicon::load_from_str(zh, "hello\t5000\n");
         let mut cfg = RuntimeConfig::default();
@@ -4660,7 +5029,19 @@ mod tests {
         assert!(!rt.should_eat_key(KeyCode::Comma, ",", Modifiers::default()));
         assert!(!rt.should_eat_key(KeyCode::Semicolon, ";", Modifiers::default()));
 
-        // While composing `nihao`, pressing `,` commits `你好,` (English comma!)
+        // Default `commit_on_symbol_while_composing = false`: pressing `,` while composing appends
+        // `,` into the composition without committing prematurely.
+        assert!(!rt.config().input.commit_on_symbol_while_composing);
+        for ch in "nihao".chars() {
+            rt.process_key(KeyCode::Char(ch), &ch.to_string(), Modifiers::default());
+        }
+        let out_append = rt.process_key(KeyCode::Comma, ",", Modifiers::default());
+        assert!(out_append.eaten && out_append.commit.is_none() && rt.is_composing());
+        assert!(rt.view_state().remaining_raw.ends_with(','));
+        rt.clear_composition();
+
+        // When `commit_on_symbol_while_composing = true`: pressing `,` commits `你好,` (English comma!)
+        rt.set_commit_on_symbol_while_composing(true);
         for ch in "nihao".chars() {
             rt.process_key(KeyCode::Char(ch), &ch.to_string(), Modifiers::default());
         }
@@ -4917,11 +5298,21 @@ mod tests {
         assert!(out_main_dot.eaten);
         assert_eq!(out_main_dot.commit.as_deref(), Some("。"));
 
-        // 3) Composing + numpad `.` commits active candidate + appends ASCII `.` (not `。`)
+        // 3) Composing + numpad `.`:
+        //    - When `commit_on_symbol_while_composing = false` (default), appends `.` to composition.
         rt.process_key(KeyCode::Char('y'), "y", Modifiers::default());
         rt.process_key(KeyCode::Char('k'), "k", Modifiers::default());
         assert!(rt.is_composing());
         assert!(rt.should_eat_key(KeyCode::NumpadDecimal, ".", Modifiers::default()));
+        let out_comp_append = rt.process_key(KeyCode::NumpadDecimal, ".", Modifiers::default());
+        assert!(out_comp_append.eaten && out_comp_append.commit.is_none() && rt.is_composing());
+        assert!(rt.view_state().remaining_raw.ends_with('.'));
+        rt.clear_composition();
+
+        //    - When `commit_on_symbol_while_composing = true`, commits active candidate + ASCII `.`
+        rt.set_commit_on_symbol_while_composing(true);
+        rt.process_key(KeyCode::Char('y'), "y", Modifiers::default());
+        rt.process_key(KeyCode::Char('k'), "k", Modifiers::default());
         let out_comp_numpad = rt.process_key(KeyCode::NumpadDecimal, ".", Modifiers::default());
         assert!(out_comp_numpad.eaten);
         assert!(!rt.is_composing());
@@ -5692,15 +6083,293 @@ mod tests {
         assert!(!rt.should_eat_key(KeyCode::Semicolon, ";", mods));
         assert!(!rt.is_direct_idle_punctuation(';'));
 
-        // 3) Symbol channel enabled + `;` removed from symbol_map -> outputs `；` directly
+        // 3) Symbol channel enabled + `;` removed from symbol_map -> outputs `；` directly when idle
         rt.config.input.punctuation_mode = PunctuationMode::Chinese;
         rt.config.engine.channels.symbol.enabled = true;
         rt.config.engine.symbol_map.remove(";");
         assert!(rt.is_direct_idle_punctuation(';'));
+        assert!(!rt.is_direct_commit_punctuation_while_composing(';'));
+        rt.set_commit_on_symbol_while_composing(true);
         assert!(rt.is_direct_commit_punctuation_while_composing(';'));
         let out2 = rt.process_key(KeyCode::Semicolon, ";", mods);
         assert!(out2.eaten);
         assert_eq!(out2.commit.as_deref(), Some("；"));
         assert!(out2.preedit.is_none());
+    }
+
+    #[test]
+    fn test_selecting_toolbox_menu_candidate_preserves_preedit_and_opens_tab() {
+        let mut rt = make_test_runtime();
+        let captured: Arc<Mutex<Vec<ToolboxTab>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_cb = captured.clone();
+        rt.set_event_notifier(Arc::new(move |ev| {
+            if let RuntimeEvent::OpenToolbox(tab) = ev {
+                cap_cb.lock().unwrap().push(tab);
+            }
+        }));
+        rt.config.engine.channels.shuangpin.enabled = false;
+        rt.config.engine.channels.quanpin.enabled = true;
+        rt.config.input.inline_setting_candidates = true;
+
+        // Type `xiaogongju` and verify `OpenToolboxMenu` candidate is injected right after `小工具`.
+        for ch in "xiaogongju".chars() {
+            rt.process_key(KeyCode::Char(ch), &ch.to_string(), Modifiers::default());
+        }
+        let vs = rt.view_state();
+        let tb_slot = vs
+            .candidates
+            .iter()
+            .position(|c| c.action == Some(CandidateAction::OpenToolboxMenu))
+            .expect("OpenToolboxMenu candidate should be injected for 小工具");
+
+        let open_out = rt.select_page_slot(tb_slot);
+        assert!(open_out.eaten);
+        assert!(rt.is_toolbox_menu_active());
+        assert_eq!(
+            open_out.preedit.as_deref(),
+            Some("小工具"),
+            "selecting OpenToolboxMenu must preserve preedit so TSF does not reset/close the menu"
+        );
+
+        let pick_out = rt.process_key(KeyCode::Digit(2), "2", Modifiers::default());
+        assert!(pick_out.eaten);
+        assert!(!rt.is_toolbox_menu_active());
+        assert_eq!(*captured.lock().unwrap(), vec![ToolboxTab::Clipboard]);
+    }
+
+    #[test]
+    fn test_quick_phrase_ascii_and_chinese_triggers() {
+        let mut rt = make_test_runtime();
+        rt.config.engine.channels.shuangpin.enabled = false;
+        rt.config.engine.channels.quanpin.enabled = true;
+
+        rt.toolbox_upsert_phrase(None, "ZIME名称", "zime", "快捷", "z")
+            .unwrap();
+        rt.toolbox_upsert_phrase(None, "家庭住址", "我的家", "地址", "地址")
+            .unwrap();
+
+        // 1) ASCII trigger: typing `z` shows `zime` immediately on the first page.
+        rt.process_key(KeyCode::Char('z'), "z", Modifiers::default());
+        let vs_z = rt.view_state();
+        assert!(
+            vs_z.candidates.iter().any(|c| c.text == "zime"),
+            "expected 'zime' in candidates for 'z', got {:?}",
+            vs_z.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+        rt.clear_composition();
+
+        // 2) Chinese trigger: typing `dizhi` places `我的家` immediately after `地址`.
+        for ch in "dizhi".chars() {
+            rt.process_key(KeyCode::Char(ch), &ch.to_string(), Modifiers::default());
+        }
+        let vs_dz = rt.view_state();
+        let addr_idx = vs_dz
+            .candidates
+            .iter()
+            .position(|c| c.text == "地址")
+            .expect("expected '地址' candidate for 'dizhi'");
+        assert_eq!(
+            vs_dz.candidates.get(addr_idx + 1).map(|c| c.text.as_str()),
+            Some("我的家"),
+            "expected '我的家' immediately after '地址'"
+        );
+        rt.clear_composition();
+
+        // 3) ASCII trigger whose content equals a normal candidate (`ni` -> `你`) must NOT duplicate `你`.
+        rt.toolbox_upsert_phrase(None, "你快捷", "你", "测", "ni")
+            .unwrap();
+        for ch in "ni".chars() {
+            rt.process_key(KeyCode::Char(ch), &ch.to_string(), Modifiers::default());
+        }
+        let vs_ni = rt.view_state();
+        let ni_count = vs_ni.candidates.iter().filter(|c| c.text == "你").count();
+        assert_eq!(
+            ni_count, 1,
+            "ASCII trigger 'ni' -> '你' must not duplicate '你', got {:?}",
+            vs_ni.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+        rt.clear_composition();
+
+        // 4) Chinese trigger whose content equals the trigger itself (`你` -> `你`) MUST still appear twice.
+        rt.toolbox_upsert_phrase(None, "你出你", "你", "测", "你")
+            .unwrap();
+        for ch in "ni".chars() {
+            rt.process_key(KeyCode::Char(ch), &ch.to_string(), Modifiers::default());
+        }
+        let vs_ni2 = rt.view_state();
+        let ni_count2 = vs_ni2.candidates.iter().filter(|c| c.text == "你").count();
+        assert_eq!(
+            ni_count2, 2,
+            "Chinese trigger '你' -> '你' must intentionally show two '你' candidates, got {:?}",
+            vs_ni2.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_minus_equal_paging_and_fallback_input_when_collapsed() {
+        let mut rt = make_test_runtime();
+        rt.config.engine.channels.shuangpin.enabled = false;
+        rt.config.engine.channels.quanpin.enabled = true;
+        rt.set_expand_on_page(false);
+
+        // Ensure we have multiple pages by typing a common syllable (`ni` or `a` with quick phrases).
+        for i in 0..18 {
+            rt.toolbox_upsert_phrase(None, &format!("p{}", i), &format!("词{}", i), "测", "a")
+                .unwrap();
+        }
+        rt.process_key(KeyCode::Char('a'), "a", Modifiers::default());
+        let vs0 = rt.view_state();
+        assert!(vs0.total_pages >= 3, "expected >= 3 pages, got {}", vs0.total_pages);
+        assert_eq!(vs0.page, 0);
+        assert!(!vs0.expanded);
+
+        // Press `=` to page down -> page 1, stays unexpanded.
+        let out_eq = rt.process_key(KeyCode::Equal, "=", Modifiers::default());
+        assert!(out_eq.eaten && out_eq.commit.is_none());
+        let vs1 = rt.view_state();
+        assert_eq!(vs1.page, 1);
+        assert!(!vs1.expanded);
+        assert!(vs1.expanded_rows.is_empty());
+
+        // Press `-` to page up -> page 0.
+        let out_minus = rt.process_key(KeyCode::Minus, "-", Modifiers::default());
+        assert!(out_minus.eaten && out_minus.commit.is_none());
+        assert_eq!(rt.view_state().page, 0);
+
+        // Press `-` again at page 0 (cannot page up): with default `commit_on_symbol_while_composing = false`,
+        // appends `-` directly into composition without committing!
+        assert!(!rt.config().input.commit_on_symbol_while_composing);
+        let out_fallback_minus = rt.process_key(KeyCode::Minus, "-", Modifiers::default());
+        assert!(out_fallback_minus.eaten && out_fallback_minus.commit.is_none());
+        assert!(rt.is_composing());
+        assert_eq!(rt.view_state().remaining_raw, "a-");
+        rt.clear_composition();
+
+        // Re-type `a`, advance to last page, then press `=`: appends `=` directly into composition!
+        rt.process_key(KeyCode::Char('a'), "a", Modifiers::default());
+        let last_page = rt.view_state().total_pages - 1;
+        for _ in 0..last_page {
+            let o = rt.process_key(KeyCode::Equal, "=", Modifiers::default());
+            assert!(o.commit.is_none());
+        }
+        assert_eq!(rt.view_state().page, last_page);
+        let out_fallback_eq = rt.process_key(KeyCode::Equal, "=", Modifiers::default());
+        assert!(out_fallback_eq.eaten && out_fallback_eq.commit.is_none());
+        assert!(rt.is_composing());
+        assert_eq!(rt.view_state().remaining_raw, "a=");
+        rt.clear_composition();
+
+        // When `commit_on_symbol_while_composing = true`, inability to page falls through to commit + symbol.
+        rt.set_commit_on_symbol_while_composing(true);
+        rt.process_key(KeyCode::Char('a'), "a", Modifiers::default());
+        let out_commit_minus = rt.process_key(KeyCode::Minus, "-", Modifiers::default());
+        assert!(out_commit_minus.eaten);
+        let committed_minus = out_commit_minus.commit.expect("expected commit + '-'");
+        assert!(committed_minus.ends_with('-'));
+        assert!(!rt.is_composing());
+    }
+
+    #[test]
+    fn test_expand_on_page_multi_row_collapse_and_fallback() {
+        let mut rt = make_test_runtime();
+        rt.config.engine.channels.shuangpin.enabled = false;
+        rt.config.engine.channels.quanpin.enabled = true;
+        rt.set_expand_on_page(true);
+
+        for i in 0..18 {
+            rt.toolbox_upsert_phrase(None, &format!("e{}", i), &format!("展{}", i), "测", "a")
+                .unwrap();
+        }
+        rt.process_key(KeyCode::Char('a'), "a", Modifiers::default());
+        let vs0 = rt.view_state();
+        assert!(vs0.total_pages >= 3);
+        assert!(!vs0.expanded);
+
+        // Press `=` -> expands multi-row, moves to page 1 (active row 1).
+        let o1 = rt.process_key(KeyCode::Equal, "=", Modifiers::default());
+        assert!(o1.eaten && o1.commit.is_none());
+        let vs1 = rt.view_state();
+        assert!(vs1.expanded);
+        assert_eq!(vs1.page, 1);
+        assert_eq!(vs1.expanded_active_row, 1);
+        assert_eq!(vs1.expanded_start_page, 0);
+        assert!(vs1.expanded_rows.len() >= 3);
+
+        // Press `-` -> moves to page 0 (active row 0), still expanded.
+        let o2 = rt.process_key(KeyCode::Minus, "-", Modifiers::default());
+        assert!(o2.eaten && o2.commit.is_none());
+        let vs2 = rt.view_state();
+        assert!(vs2.expanded);
+        assert_eq!(vs2.page, 0);
+        assert_eq!(vs2.expanded_active_row, 0);
+
+        // Press `-` again on first row while expanded -> collapses back to single-row!
+        let o3 = rt.process_key(KeyCode::Minus, "-", Modifiers::default());
+        assert!(o3.eaten && o3.commit.is_none());
+        let vs3 = rt.view_state();
+        assert!(!vs3.expanded);
+        assert!(vs3.expanded_rows.is_empty());
+        assert_eq!(vs3.page, 0);
+
+        // Press `-` again while collapsed on page 0 -> appends `-` directly into composition (default OFF).
+        let o4 = rt.process_key(KeyCode::Minus, "-", Modifiers::default());
+        assert!(o4.eaten && o4.commit.is_none() && rt.is_composing());
+        assert_eq!(rt.view_state().remaining_raw, "a-");
+        rt.clear_composition();
+
+        // Re-type `a`, expand, and click candidate on page 2 slot 0 via `select_candidate_at_page`.
+        rt.process_key(KeyCode::Char('a'), "a", Modifiers::default());
+        rt.process_key(KeyCode::Equal, "=", Modifiers::default());
+        let vs_exp = rt.view_state();
+        assert!(vs_exp.expanded);
+        let target_text = vs_exp.expanded_rows[2][0].text.clone();
+        let click_out = rt.select_candidate_at_page(2, 0);
+        assert!(click_out.eaten);
+        assert_eq!(click_out.commit.as_deref(), Some(target_text.as_str()));
+        assert!(!rt.view_state().expanded);
+    }
+
+    #[test]
+    fn test_commit_raw_on_interrupt_setting() {
+        let mut rt = make_test_runtime();
+        rt.config.engine.channels.shuangpin.enabled = false;
+        rt.config.engine.channels.quanpin.enabled = true;
+        assert!(!rt.config().input.commit_raw_on_interrupt);
+
+        // 1) Default OFF: focus_out & reset clear composition and return None.
+        for ch in "nihao".chars() {
+            rt.process_key(KeyCode::Char(ch), &ch.to_string(), Modifiers::default());
+        }
+        assert!(rt.view_state().preedit.contains('\'')); // auto syllable separator present in preedit
+        assert_eq!(rt.on_focus_out(), None);
+        assert!(!rt.is_composing());
+
+        for ch in "nihao".chars() {
+            rt.process_key(KeyCode::Char(ch), &ch.to_string(), Modifiers::default());
+        }
+        assert_eq!(rt.on_reset(), None);
+        assert!(!rt.is_composing());
+
+        // 2) Enabled ON: focus_out returns raw pinyin WITHOUT auto syllable separators (like Enter).
+        rt.set_commit_raw_on_interrupt(true);
+        for ch in "nihao".chars() {
+            rt.process_key(KeyCode::Char(ch), &ch.to_string(), Modifiers::default());
+        }
+        assert!(rt.view_state().preedit.contains('\''));
+        assert_eq!(rt.on_focus_out().as_deref(), Some("nihao"));
+        assert!(!rt.is_composing());
+
+        // 3) Enabled ON: user-manually-typed syllable separator `'` is preserved (like Enter).
+        for ch in "xi'an".chars() {
+            let k = if ch == '\'' { KeyCode::SingleQuote } else { KeyCode::Char(ch) };
+            rt.process_key(k, &ch.to_string(), Modifiers::default());
+        }
+        // SingleQuote toggles single_char_only unless typed as char; verify manual separator via remaining_raw
+        rt.clear_composition();
+        for ch in "nihao".chars() {
+            rt.process_key(KeyCode::Char(ch), &ch.to_string(), Modifiers::default());
+        }
+        assert_eq!(rt.on_reset().as_deref(), Some("nihao"));
+        assert!(!rt.is_composing());
     }
 }

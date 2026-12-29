@@ -1,0 +1,626 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ZIME 图片预览</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+<style>
+:root {
+  --bg: #0c1018;
+  --panel: #141a26;
+  --panel-2: #1c2434;
+  --border: rgba(255,255,255,0.10);
+  --text: #f1f5f9;
+  --muted: #94a3b8;
+  --accent: #5b82ff;
+  --accent-soft: rgba(91,130,255,0.18);
+  --danger: #f87171;
+  --ok: #34d399;
+  --checker-a: #1a2232;
+  --checker-b: #131926;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #eef2f7;
+    --panel: #ffffff;
+    --panel-2: #f1f5f9;
+    --border: rgba(15,23,42,0.12);
+    --text: #0f172a;
+    --muted: #64748b;
+    --accent: #3b66f5;
+    --accent-soft: rgba(59,102,245,0.12);
+    --danger: #ef4444;
+    --ok: #10b981;
+    --checker-a: #f8fafc;
+    --checker-b: #e2e8f0;
+  }
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  height: 100%; overflow: hidden;
+  overscroll-behavior: none;
+  overscroll-behavior-x: none;
+  overscroll-behavior-y: none;
+  touch-action: none;
+  user-select: none;
+  background: var(--bg); color: var(--text);
+  font-family: "Microsoft YaHei UI", "Segoe UI Variable", system-ui, sans-serif;
+  font-size: 12.5px;
+}
+body { display: flex; flex-direction: column; height: 100vh; }
+
+.topbar {
+  min-height: 50px; padding: 6px 12px;
+  background: var(--panel); border-bottom: 1px solid var(--border);
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  flex-wrap: wrap; flex-shrink: 0; z-index: 20;
+}
+.group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.sep { width: 1px; height: 20px; background: var(--border); margin: 0 3px; }
+.title { font-weight: 700; font-size: 13.5px; display: flex; align-items: center; gap: 6px; margin-right: 4px; }
+.meta { color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+
+.btn {
+  height: 30px; padding: 0 10px; border-radius: 7px;
+  border: 1px solid var(--border); background: var(--panel-2); color: var(--text);
+  font-family: inherit; font-size: 12px; font-weight: 600;
+  cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
+  transition: .12s; white-space: nowrap;
+}
+.btn:hover { filter: brightness(1.08); border-color: var(--accent); }
+.btn.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+.btn-primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+.btn-primary:hover { filter: brightness(1.08); }
+.btn-ok { background: rgba(16,185,129,0.16); color: var(--ok); border-color: rgba(16,185,129,0.35); }
+.btn-sm { height: 28px; padding: 0 8px; font-size: 11.5px; }
+
+.color-input {
+  width: 28px; height: 28px; border-radius: 7px; border: 1px solid var(--border);
+  padding: 2px; background: var(--panel-2); cursor: pointer;
+}
+.size-input { width: 78px; accent-color: var(--accent); cursor: pointer; }
+.angle-input { width: 84px; accent-color: var(--accent); cursor: pointer; }
+.zoom-label, .angle-label {
+  min-width: 44px; text-align: center; font-variant-numeric: tabular-nums;
+  font-size: 11.5px; font-weight: 600; color: var(--muted);
+}
+
+.stage {
+  flex: 1; overflow: hidden; display: flex; align-items: center; justify-content: center;
+  position: relative;
+  overscroll-behavior: none;
+  overscroll-behavior-x: none;
+  overscroll-behavior-y: none;
+  touch-action: none;
+  background-image:
+    linear-gradient(45deg, var(--checker-a) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--checker-a) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--checker-a) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--checker-a) 75%);
+  background-size: 20px 20px;
+  background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+  background-color: var(--checker-b);
+  cursor: grab;
+}
+.stage.panning { cursor: grabbing; }
+.stage.rotating { cursor: alias; }
+.stage.tool-draw { cursor: crosshair; }
+.stage.tool-text { cursor: text; }
+
+.canvas-wrap {
+  box-shadow: 0 16px 48px rgba(0,0,0,0.38);
+  border-radius: 4px; line-height: 0;
+  transform-origin: center center;
+  will-change: transform;
+  background: transparent;
+}
+canvas { display: block; pointer-events: auto; }
+
+.text-overlay {
+  position: fixed; display: none; z-index: 40;
+  background: rgba(15,23,42,0.88); color: #fff;
+  border: 1.5px solid var(--accent); border-radius: 6px;
+  padding: 4px 8px; font-family: inherit; font-weight: 700; outline: none;
+  min-width: 120px; user-select: text;
+}
+
+.statusbar {
+  height: 28px; padding: 0 12px; background: var(--panel);
+  border-top: 1px solid var(--border); display: flex; align-items: center;
+  justify-content: space-between; font-size: 11px; color: var(--muted); flex-shrink: 0;
+}
+
+.toast {
+  position: fixed; bottom: 42px; left: 50%; transform: translateX(-50%);
+  background: #0f172a; color: #fff; padding: 7px 15px; border-radius: 999px;
+  font-size: 12px; font-weight: 600; display: none; z-index: 100;
+  box-shadow: 0 8px 24px rgba(0,0,0,0.4);
+}
+.toast.err { background: var(--danger); }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="group">
+    <span class="title">🖼️ 图片预览</span>
+    <span id="imgMeta" class="meta">加载中…</span>
+    <span class="sep"></span>
+    <button class="btn btn-sm active" data-tool="view" title="左键拖动平移 · 右键拖动无极旋转 · 滚轮缩放">查看</button>
+    <button class="btn btn-sm" data-tool="pen" title="自由画笔">画笔</button>
+    <button class="btn btn-sm" data-tool="arrow" title="箭头标注">箭头</button>
+    <button class="btn btn-sm" data-tool="rect" title="矩形框标注">矩形</button>
+    <button class="btn btn-sm" data-tool="text" title="文字标注（点击画面输入）">文字</button>
+    <input id="colorPicker" class="color-input" type="color" value="#ef4444" title="颜色" />
+    <input id="sizeRange" class="size-input" type="range" min="1" max="20" value="4" title="粗细/字号" />
+    <span id="sizeVal" class="meta">4px</span>
+  </div>
+
+  <div class="group">
+    <button class="btn btn-sm" id="btnRotL" title="逆时针旋转90°">↺ -90°</button>
+    <button class="btn btn-sm" id="btnRotR" title="顺时针旋转90°">↻ +90°</button>
+    <input id="angleRange" class="angle-input" type="range" min="-180" max="180" step="0.5" value="0" title="无极旋转角度" />
+    <span id="angleLabel" class="angle-label">0°</span>
+    <button class="btn btn-sm" id="btnFlipH" title="水平翻转">⇄ 翻转</button>
+    <span class="sep"></span>
+    <button class="btn btn-sm" id="btnZoomOut" title="缩小">−</button>
+    <span id="zoomLabel" class="zoom-label">100%</span>
+    <button class="btn btn-sm" id="btnZoomIn" title="放大">＋</button>
+    <button class="btn btn-sm" id="btnZoomFit" title="居中适应窗口并归零视图">适应</button>
+    <span class="sep"></span>
+    <button class="btn btn-sm" id="btnUndo" title="撤销 (Ctrl+Z)">撤销</button>
+    <button class="btn btn-sm" id="btnReset" title="重置到原图">重置</button>
+    <button class="btn btn-sm btn-ok" id="btnCopy" title="复制当前图片到剪切板">复制图片</button>
+    <button class="btn btn-sm" id="btnDownload" title="下载为 PNG">下载</button>
+    <button class="btn btn-sm btn-primary" id="btnSave" title="保存并覆盖剪切板记录 (Ctrl+S)">保存</button>
+  </div>
+</header>
+
+<main class="stage" id="stage">
+  <div class="canvas-wrap" id="canvasWrap">
+    <canvas id="editorCanvas"></canvas>
+  </div>
+</main>
+
+<input id="textInput" class="text-overlay" type="text" placeholder="输入标注文字，回车确认" />
+
+<footer class="statusbar">
+  <span id="hint">查看模式：左键拖动平移 · 右键拖动（或 Shift+左键）无极旋转 · 滚轮缩放 · Ctrl+Z 撤销 · Ctrl+S 保存</span>
+  <span id="statusText">就绪</span>
+</footer>
+<div id="toast" class="toast"></div>
+
+<script>
+(() => {
+  const params = new URLSearchParams(window.location.search);
+  const clipId = params.get('id') || '';
+  const canvas = document.getElementById('editorCanvas');
+  const ctx = canvas.getContext('2d');
+  const wrap = document.getElementById('canvasWrap');
+  const stage = document.getElementById('stage');
+  const textInput = document.getElementById('textInput');
+  const $ = (id) => document.getElementById(id);
+
+  let tool = 'view';
+  let zoom = 1.0;
+  let panX = 0;
+  let panY = 0;
+  let angleDeg = 0; // stepless rotation angle in degrees
+  let dirty = false;
+  let history = [];
+  let origDataUrl = null;
+
+  // Interaction states
+  let panning = false;
+  let panStartX = 0, panStartY = 0, panOrigX = 0, panOrigY = 0;
+  let rotating = false;
+  let rotStartAngle = 0, rotOrigDeg = 0;
+  let drawing = false;
+  let startX = 0, startY = 0;
+  let snapshot = null;
+  let pendingTextPt = null;
+
+  function toast(msg, isErr = false) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.className = 'toast' + (isErr ? ' err' : '');
+    el.style.display = 'block';
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => { el.style.display = 'none'; }, 2200);
+  }
+
+  function normAngle(deg) {
+    let a = ((deg + 180) % 360 + 360) % 360 - 180;
+    return Math.round(a * 10) / 10;
+  }
+
+  function updateTransform() {
+    wrap.style.transform = `translate(${panX}px, ${panY}px) rotate(${angleDeg}deg) scale(${zoom})`;
+    $('zoomLabel').textContent = `${Math.round(zoom * 100)}%`;
+    $('angleLabel').textContent = `${angleDeg.toFixed(angleDeg % 1 === 0 ? 0 : 1)}°`;
+    $('angleRange').value = Math.max(-180, Math.min(180, angleDeg));
+    const hasAngle = Math.abs(angleDeg) > 0.05;
+    $('imgMeta').textContent = `${canvas.width} × ${canvas.height}${(dirty || hasAngle) ? ' · 未保存' : ''}`;
+  }
+
+  function fitZoom() {
+    if (!canvas.width || !canvas.height) return;
+    const availW = Math.max(120, stage.clientWidth - 48);
+    const availH = Math.max(120, stage.clientHeight - 48);
+    const rad = Math.abs(angleDeg * Math.PI / 180);
+    const bw = Math.abs(canvas.width * Math.cos(rad)) + Math.abs(canvas.height * Math.sin(rad));
+    const bh = Math.abs(canvas.width * Math.sin(rad)) + Math.abs(canvas.height * Math.cos(rad));
+    zoom = Math.max(0.1, Math.min(8, Math.min(availW / bw, availH / bh, 1.0)));
+    panX = 0;
+    panY = 0;
+    updateTransform();
+  }
+
+  function pushUndo() {
+    try {
+      history.push({ dataUrl: canvas.toDataURL('image/png'), angleDeg });
+      if (history.length > 20) history.shift();
+    } catch (_) {}
+  }
+
+  function loadSnapshot(snap, markDirty) {
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        canvas.width = img.naturalWidth;
+        canvas.height = img.naturalHeight;
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0);
+        angleDeg = snap.angleDeg || 0;
+        dirty = markDirty;
+        updateTransform();
+        resolve();
+      };
+      img.src = snap.dataUrl;
+    });
+  }
+
+  async function init() {
+    if (!clipId) {
+      $('imgMeta').textContent = '缺少图片 ID';
+      return;
+    }
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      canvas.width = img.naturalWidth;
+      canvas.height = img.naturalHeight;
+      ctx.drawImage(img, 0, 0);
+      origDataUrl = canvas.toDataURL('image/png');
+      dirty = false;
+      angleDeg = 0;
+      fitZoom();
+      $('statusText').textContent = '已加载原图';
+    };
+    img.onerror = () => {
+      $('imgMeta').textContent = '图片加载失败';
+      toast('图片不存在或已被删除', true);
+    };
+    img.src = `/api/toolbox/clipboard/image?id=${encodeURIComponent(clipId)}&_=${Date.now()}`;
+  }
+
+  function setTool(next) {
+    tool = next;
+    document.querySelectorAll('[data-tool]').forEach(b => b.classList.toggle('active', b.dataset.tool === next));
+    stage.className = 'stage' + (next === 'text' ? ' tool-text' : (next === 'view' ? '' : ' tool-draw'));
+    hideTextInput();
+  }
+
+  // Exact inverse-transform mapping from client screen coordinates to unrotated canvas pixels!
+  function canvasCoords(e) {
+    const sr = stage.getBoundingClientRect();
+    const cx = sr.left + sr.width / 2 + panX;
+    const cy = sr.top + sr.height / 2 + panY;
+    const dx = e.clientX - cx;
+    const dy = e.clientY - cy;
+    const rad = -angleDeg * Math.PI / 180;
+    const rx = (dx * Math.cos(rad) - dy * Math.sin(rad)) / zoom;
+    const ry = (dx * Math.sin(rad) + dy * Math.cos(rad)) / zoom;
+    return { x: rx + canvas.width / 2, y: ry + canvas.height / 2 };
+  }
+
+  function pointerAngleAroundCenter(e) {
+    const sr = stage.getBoundingClientRect();
+    const cx = sr.left + sr.width / 2 + panX;
+    const cy = sr.top + sr.height / 2 + panY;
+    return Math.atan2(e.clientY - cy, e.clientX - cx) * 180 / Math.PI;
+  }
+
+  function drawArrow(x1, y1, x2, y2, color, lw) {
+    const head = Math.max(10, lw * 3.5);
+    const angle = Math.atan2(y2 - y1, x2 - x1);
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.lineWidth = lw;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(x2, y2);
+    ctx.lineTo(x2 - head * Math.cos(angle - Math.PI / 6), y2 - head * Math.sin(angle - Math.PI / 6));
+    ctx.lineTo(x2 - head * Math.cos(angle + Math.PI / 6), y2 - head * Math.sin(angle + Math.PI / 6));
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function hideTextInput() {
+    textInput.style.display = 'none';
+    textInput.value = '';
+    pendingTextPt = null;
+  }
+
+  function commitTextAnnotation() {
+    if (!pendingTextPt) return;
+    const val = textInput.value.trim();
+    if (val) {
+      pushUndo();
+      const lw = Number($('sizeRange').value);
+      const fontSize = Math.max(14, lw * 6);
+      ctx.font = `700 ${fontSize}px "Microsoft YaHei UI", sans-serif`;
+      ctx.fillStyle = $('colorPicker').value;
+      ctx.textBaseline = 'top';
+      ctx.fillText(val, pendingTextPt.x, pendingTextPt.y);
+      dirty = true;
+      updateTransform();
+    }
+    hideTextInput();
+  }
+
+  // Prevent browser context menu & accidental swipe navigation on the stage (capture phase).
+  window.addEventListener('contextmenu', (e) => {
+    if (e.target === canvas || e.target === stage || e.target === wrap || rotating) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, { capture: true, passive: false });
+
+  stage.addEventListener('mousedown', (e) => {
+    // Right mouse button (or Shift+left / middle button) starts stepless rotation!
+    if (e.button === 2 || e.button === 1 || (e.button === 0 && e.shiftKey && tool === 'view')) {
+      e.preventDefault();
+      e.stopPropagation();
+      rotating = true;
+      rotStartAngle = pointerAngleAroundCenter(e);
+      rotOrigDeg = angleDeg;
+      stage.classList.add('rotating');
+      return;
+    }
+    if (e.button !== 0) return;
+
+    // Left mouse button in view mode drags/pans the image freely.
+    if (tool === 'view') {
+      e.preventDefault();
+      panning = true;
+      panStartX = e.clientX;
+      panStartY = e.clientY;
+      panOrigX = panX;
+      panOrigY = panY;
+      stage.classList.add('panning');
+      return;
+    }
+
+    const pt = canvasCoords(e);
+    if (tool === 'text') {
+      e.preventDefault();
+      pendingTextPt = pt;
+      const fs = Math.max(14, Number($('sizeRange').value) * 6);
+      textInput.style.fontSize = `${Math.min(32, Math.max(13, fs * zoom))}px`;
+      textInput.style.color = $('colorPicker').value;
+      textInput.style.left = `${Math.min(window.innerWidth - 180, e.clientX)}px`;
+      textInput.style.top = `${Math.min(window.innerHeight - 50, e.clientY)}px`;
+      textInput.style.display = 'block';
+      textInput.focus();
+      return;
+    }
+
+    pushUndo();
+    drawing = true;
+    startX = pt.x;
+    startY = pt.y;
+    snapshot = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    if (tool === 'pen') {
+      ctx.strokeStyle = $('colorPicker').value;
+      ctx.lineWidth = Number($('sizeRange').value);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(pt.x, pt.y);
+    }
+  });
+
+  window.addEventListener('mousemove', (e) => {
+    if (rotating) {
+      e.preventDefault();
+      const cur = pointerAngleAroundCenter(e);
+      angleDeg = normAngle(rotOrigDeg + (cur - rotStartAngle));
+      updateTransform();
+      return;
+    }
+    if (panning) {
+      e.preventDefault();
+      panX = panOrigX + (e.clientX - panStartX);
+      panY = panOrigY + (e.clientY - panStartY);
+      updateTransform();
+      return;
+    }
+    if (!drawing) return;
+    const pt = canvasCoords(e);
+    const color = $('colorPicker').value;
+    const lw = Number($('sizeRange').value);
+    if (tool === 'pen') {
+      ctx.lineTo(pt.x, pt.y);
+      ctx.stroke();
+    } else if (tool === 'rect') {
+      ctx.putImageData(snapshot, 0, 0);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lw;
+      ctx.strokeRect(startX, startY, pt.x - startX, pt.y - startY);
+    } else if (tool === 'arrow') {
+      ctx.putImageData(snapshot, 0, 0);
+      drawArrow(startX, startY, pt.x, pt.y, color, lw);
+    }
+  });
+
+  window.addEventListener('mouseup', () => {
+    if (rotating) {
+      rotating = false;
+      stage.classList.remove('rotating');
+    }
+    if (panning) {
+      panning = false;
+      stage.classList.remove('panning');
+    }
+    if (drawing) {
+      drawing = false;
+      snapshot = null;
+      dirty = true;
+      updateTransform();
+    }
+  });
+
+  textInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); commitTextAnnotation(); }
+    if (e.key === 'Escape') { hideTextInput(); }
+  });
+  textInput.addEventListener('blur', () => commitTextAnnotation());
+
+  // Bake current stepless rotation angle into an output canvas for Save / Copy / Download.
+  function renderExportCanvas() {
+    if (Math.abs(angleDeg) < 0.05) return canvas;
+    const rad = angleDeg * Math.PI / 180;
+    const cos = Math.abs(Math.cos(rad));
+    const sin = Math.abs(Math.sin(rad));
+    const out = document.createElement('canvas');
+    out.width = Math.max(1, Math.round(canvas.width * cos + canvas.height * sin));
+    out.height = Math.max(1, Math.round(canvas.width * sin + canvas.height * cos));
+    const oc = out.getContext('2d');
+    oc.translate(out.width / 2, out.height / 2);
+    oc.rotate(rad);
+    oc.drawImage(canvas, -canvas.width / 2, -canvas.height / 2);
+    return out;
+  }
+
+  function flipH() {
+    if (!canvas.width || !canvas.height) return;
+    pushUndo();
+    const tmp = document.createElement('canvas');
+    tmp.width = canvas.width;
+    tmp.height = canvas.height;
+    const tc = tmp.getContext('2d');
+    tc.translate(tmp.width, 0);
+    tc.scale(-1, 1);
+    tc.drawImage(canvas, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(tmp, 0, 0);
+    dirty = true;
+    updateTransform();
+  }
+
+  async function saveImage() {
+    if (!clipId) return false;
+    const outCanvas = renderExportCanvas();
+    return new Promise((resolve) => {
+      outCanvas.toBlob(async (blob) => {
+        if (!blob) { toast('导出 PNG 失败', true); return resolve(false); }
+        try {
+          const resp = await fetch(`/api/toolbox/clipboard/image/save?id=${encodeURIComponent(clipId)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'image/png' },
+            body: blob,
+          });
+          const data = await resp.json();
+          if (data.ok) {
+            if (outCanvas !== canvas) {
+              canvas.width = outCanvas.width;
+              canvas.height = outCanvas.height;
+              ctx.clearRect(0, 0, canvas.width, canvas.height);
+              ctx.drawImage(outCanvas, 0, 0);
+              angleDeg = 0;
+            }
+            dirty = false;
+            origDataUrl = canvas.toDataURL('image/png');
+            updateTransform();
+            $('statusText').textContent = '已保存覆盖原图';
+            toast('已保存并更新剪切板记录');
+            resolve(true);
+          } else {
+            toast(data.error || '保存失败', true);
+            resolve(false);
+          }
+        } catch (e) {
+          toast('网络错误：' + e.message, true);
+          resolve(false);
+        }
+      }, 'image/png');
+    });
+  }
+
+  async function copyImage() {
+    if (dirty || Math.abs(angleDeg) > 0.05) {
+      const ok = await saveImage();
+      if (!ok) return;
+    }
+    const resp = await fetch(`/api/toolbox/clipboard/image/copy?id=${encodeURIComponent(clipId)}`, { method: 'POST' });
+    const data = await resp.json();
+    if (data.ok) toast('已复制到系统剪切板');
+    else toast(data.error || '复制失败', true);
+  }
+
+  document.querySelectorAll('[data-tool]').forEach(b => b.onclick = () => setTool(b.dataset.tool));
+  $('sizeRange').oninput = () => $('sizeVal').textContent = `${$('sizeRange').value}px`;
+  $('angleRange').oninput = () => { angleDeg = normAngle(Number($('angleRange').value)); updateTransform(); };
+  $('btnRotL').onclick = () => { angleDeg = normAngle(angleDeg - 90); updateTransform(); };
+  $('btnRotR').onclick = () => { angleDeg = normAngle(angleDeg + 90); updateTransform(); };
+  $('btnFlipH').onclick = flipH;
+  $('btnZoomIn').onclick = () => { zoom = Math.min(8, zoom * 1.25); updateTransform(); };
+  $('btnZoomOut').onclick = () => { zoom = Math.max(0.1, zoom / 1.25); updateTransform(); };
+  $('btnZoomFit').onclick = fitZoom;
+  $('btnUndo').onclick = () => {
+    if (!history.length) return;
+    loadSnapshot(history.pop(), true);
+  };
+  $('btnReset').onclick = () => {
+    if (!origDataUrl) return;
+    pushUndo();
+    loadSnapshot({ dataUrl: origDataUrl, angleDeg: 0 }, false).then(fitZoom);
+  };
+  $('btnSave').onclick = saveImage;
+  $('btnCopy').onclick = copyImage;
+  $('btnDownload').onclick = () => {
+    const outCanvas = renderExportCanvas();
+    const a = document.createElement('a');
+    a.download = `zime_clip_${clipId || 'image'}.png`;
+    a.href = outCanvas.toDataURL('image/png');
+    a.click();
+  };
+
+  // Block browser horizontal back/forward swipe and handle smooth zoom on wheel.
+  window.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    if (e.ctrlKey || Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
+      zoom = Math.max(0.1, Math.min(8, zoom * (e.deltaY < 0 ? 1.15 : 1 / 1.15)));
+      updateTransform();
+    } else if (Math.abs(e.deltaX) > 0) {
+      panX -= e.deltaX * 0.8;
+      updateTransform();
+    }
+  }, { passive: false });
+
+  window.addEventListener('keydown', (e) => {
+    if (document.activeElement === textInput) return;
+    if (e.ctrlKey && e.key.toLowerCase() === 'z') { e.preventDefault(); $('btnUndo').click(); }
+    if (e.ctrlKey && e.key.toLowerCase() === 's') { e.preventDefault(); saveImage(); }
+  });
+
+  init();
+})();
+</script>
+</body>
+</html>

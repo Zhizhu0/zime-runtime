@@ -6,6 +6,7 @@
     skin: null,
     surface: 'candidate',
     selectedId: null,
+    editorTheme: localStorage.getItem('zime_skin_editor_theme') === 'light' ? 'light' : 'dark',
     darkPreview: false,
     viewMode: 'design', // default to interactive draggable canvas!
     tokenVariant: 'base',
@@ -120,7 +121,16 @@
     return ct.includes('application/json') ? r.json() : r;
   }
 
+  function applyEditorTheme(theme) {
+    state.editorTheme = theme === 'light' ? 'light' : 'dark';
+    document.body.dataset.theme = state.editorTheme;
+    const btn = $('btnEditorTheme');
+    if (btn) btn.textContent = state.editorTheme === 'light' ? '深色界面' : '浅色界面';
+    try { localStorage.setItem('zime_skin_editor_theme', state.editorTheme); } catch (_) {}
+  }
+
   async function loadInitial() {
+    applyEditorTheme(state.editorTheme);
     renderPalette();
     bindEvents();
     const res = await api('/api/skin/list');
@@ -983,9 +993,12 @@
     });
 
     $('skinSelect').onchange = (e) => loadSkin(e.target.value);
+    $('btnEditorTheme').onclick = () => {
+      applyEditorTheme(state.editorTheme === 'light' ? 'dark' : 'light');
+    };
     $('btnThemeToggle').onclick = () => {
       state.darkPreview = !state.darkPreview;
-      $('btnThemeToggle').textContent = state.darkPreview ? '亮色' : '暗色';
+      $('btnThemeToggle').textContent = state.darkPreview ? '预览: 亮色' : '预览: 暗色';
       renderDesignCanvas();
       if (state.viewMode !== 'design') scheduleD2dPreview();
     };
